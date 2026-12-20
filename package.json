@@ -4,9 +4,11 @@
   "type": "module",
   "main": "bot.js",
   "engines": {
-    "node": "20.12.2"
+    "node": ">=20.0.0"
   },
   "scripts": {
+    "dev": "node bot.js",
+    "build": "node --check bot.js && node --check commands/admin.js",
     "start": "node bot.js"
   },
   "dependencies": {
