@@ -1,7 +1,7 @@
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import QRCode from 'qrcode';
 import {
@@ -86,16 +86,30 @@ const PORT = process.env.PORT || 3000;
 let latestQR = "";
 let botStatus = "connecting";
 
-app.get('/', (req, res) => {
+app.get('/', async (req, res) => {
     const statusLabel = botStatus === 'open'
         ? 'Connesso e operativo'
         : (latestQR ? 'In attesa scansione QR' : 'In avvio / riconnessione');
+    let qrBlock = '';
+    if (latestQR && botStatus !== 'open') {
+        try {
+            const qrImage = await QRCode.toDataURL(latestQR);
+            qrBlock = `
+                <div style="margin: 18px auto 22px; background: #ffffff; display: inline-block; padding: 14px; border-radius: 12px;">
+                    <img src="${qrImage}" alt="QR Code WhatsApp" style="width: 240px; height: 240px; display: block;" />
+                </div>
+                <p style="font-size: 13px; margin: 0 0 18px;">Apri WhatsApp &gt; <b>Dispositivi collegati</b> &gt; <b>Collega un dispositivo</b></p>
+            `;
+        } catch (err) {}
+    }
+    const autoRefresh = botStatus !== 'open' ? '<meta http-equiv="refresh" content="8" />' : '';
     res.status(200).send(`
         <!doctype html>
         <html lang="it">
         <head>
             <meta charset="utf-8" />
             <meta name="viewport" content="width=device-width, initial-scale=1" />
+            ${autoRefresh}
             <title>WhatsApp Bot</title>
             <style>
                 body { font-family: system-ui, -apple-system, sans-serif; background: #111317; color: #f1f5f9; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; }
@@ -112,6 +126,7 @@ app.get('/', (req, res) => {
             <div class="card">
                 <h1>WhatsApp Bot</h1>
                 <p>Stato: <b>${statusLabel}</b></p>
+                ${qrBlock}
                 <div class="actions">
                     <a class="primary" href="/panel">Apri Pannello</a>
                     <a class="secondary" href="/qr">Pagina QR Code</a>
@@ -127,9 +142,13 @@ app.get('/qr', async (req, res) => {
     if (!latestQR) {
         return res.send(`
             <html>
+                <head>
+                    <title>QR Code WhatsApp Bot</title>
+                    <meta http-equiv="refresh" content="5">
+                </head>
                 <body style="font-family: Arial; text-align: center; margin-top: 50px; background: #121212; color: white;">
                     <h2>⏳ Nessun QR Code generato al momento o bot già connesso!</h2>
-                    <p>Ricarica la pagina tra qualche secondo o riavvia il servizio se necessario.</p>
+                    <p>Ricarica automatica ogni 5 secondi...</p>
                     <p><a href="/panel" style="color: #4ade80;">Vai al Pannello</a></p>
                 </body>
             </html>
@@ -495,10 +514,23 @@ app.listen(PORT, '0.0.0.0', () => {
 const userCooldowns = new Map();
 const COOLDOWN_TIME = 5000;
 
+let reconnectTimer = null;
+
 async function startBot() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
 
+    let waVersion;
+    try {
+        const latest = await fetchLatestBaileysVersion();
+        waVersion = latest.version;
+        console.log(`ℹ️ Versione WhatsApp Web rilevata: ${waVersion.join('.')} (latest: ${latest.isLatest})`);
+    } catch (err) {
+        console.warn('⚠️ Impossibile recuperare la versione più recente di WhatsApp Web, uso fallback:', err?.message || err);
+    }
+
     const sock = makeWASocket({
+        ...(waVersion ? { version: waVersion } : {}),
+        browser: Browsers.ubuntu('Chrome'),
         auth: state,
         printQRInTerminal: false
     });
@@ -511,6 +543,7 @@ async function startBot() {
 
         if (qr) {
             latestQR = qr;
+            botStatus = "qr";
             const appUrl = process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
             console.log(`\n========================================`);
             console.log(`🔗 APRI QUESTO LINK PER IL QR CODE:`);
@@ -520,12 +553,15 @@ async function startBot() {
 
         if (connection === 'close') {
             botStatus = "closed";
+            latestQR = "";
             const statusCode = lastDisconnect?.error instanceof Boom ? lastDisconnect.error.output?.statusCode : lastDisconnect?.error?.output?.statusCode;
             const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
             console.log(`⚠️ Connessione chiusa. Codice: ${statusCode}. Riconnessione: ${shouldReconnect}`);
             
             if (shouldReconnect) {
-                setTimeout(() => {
+                if (reconnectTimer) clearTimeout(reconnectTimer);
+                reconnectTimer = setTimeout(() => {
+                    reconnectTimer = null;
                     startBot().catch((err) => console.error('Errore durante la riconnessione del bot:', err));
                 }, 5000);
             }
