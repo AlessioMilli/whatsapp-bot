@@ -1,6 +1,7 @@
 import { DisconnectReason, downloadMediaMessage } from '@whiskeysockets/baileys';
 import { GoogleGenAI } from '@google/genai';
 import fs from 'fs';
+import { executeEconomy, ECONOMY_MENU_SECTION } from './economy.js';
 
 // 📂 Percorsi dei file di database locale
 const PHONE_BLACKLIST_FILE = './phone_blacklist.json';
@@ -250,6 +251,7 @@ function getGroupConfig(chatJid) {
             historyEnabled: false,
             protectionEnabled: true,
             offlineMode: false,
+            gamesEnabled: true,
             protectedUsers: new Set()
         });
     }
@@ -282,6 +284,7 @@ if (fs.existsSync(STATE_FILE)) {
                 conf.customWelcome = typeof gConf.customWelcome === 'string' ? gConf.customWelcome : "";
                 conf.isLocked = gConf.isLocked || false;
                 conf.isInactive = gConf.isInactive || false;
+                conf.gamesEnabled = gConf.gamesEnabled !== undefined ? gConf.gamesEnabled : true;
                 if (gConf.linkWhitelist) {
                     conf.linkWhitelist = new Set(gConf.linkWhitelist);
                 }
@@ -314,6 +317,7 @@ function saveBotState() {
                 customWelcome: conf.customWelcome || "",
                 isLocked: conf.isLocked,
                 isInactive: conf.isInactive,
+                gamesEnabled: conf.gamesEnabled !== undefined ? conf.gamesEnabled : true,
                 linkWhitelist: Array.from(conf.linkWhitelist || []),
                 photoRestrictedUsers: Array.from(conf.photoRestrictedUsers),
                 protectedUsers: Array.from(conf.protectedUsers)
@@ -693,6 +697,20 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
             }).catch(() => {});
         }
 
+        const handledByEconomy = await executeEconomy(command, {
+            sock,
+            chatJid,
+            sender,
+            isGroup,
+            args,
+            targetMention,
+            isOwner,
+            config,
+            sendHumanMessage,
+            saveBotState
+        });
+        if (handledByEconomy) return true;
+
         switch (command) {
             case 'off':
             case 'offline':
@@ -1023,6 +1041,8 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
 `- cerca [query] (o web) — Ricerca sul web con fonti citate\n\n` +
 `- riassumi [numero] — Riassume gli ultimi messaggi del gruppo (default 50)\n\n` +
 `- trascrivi — Rispondi a un vocale/audio per trascriverlo in testo\n\n` +
+
+`${ECONOMY_MENU_SECTION}\n\n` +
 
 `🛠️ *GESTIONE GLOBALE, RICERCA JID E COMANDI EXTRA*\n\n` +
 `- commands (o aiuto / menu) — Mostra questa lista comandi\n\n` +

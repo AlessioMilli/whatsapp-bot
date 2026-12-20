@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "node bot.js",
-    "build": "node --check bot.js && node --check commands/admin.js",
+    "build": "node --check bot.js && node --check commands/admin.js && node --check commands/economy.js",
     "start": "node bot.js"
   },
   "dependencies": {
