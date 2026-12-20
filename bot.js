@@ -190,6 +190,8 @@ const PWA_INSTALL_UI = `
 // Stato connessione e ultimo QR code attivo
 let latestQR = "";
 let botStatus = "connecting";
+let lastDisconnectCode = null;
+let lastDisconnectReason = "";
 
 app.get('/', async (req, res) => {
     const statusLabel = botStatus === 'open'
@@ -306,6 +308,8 @@ app.get('/api/panel/status', async (req, res) => {
         connectionStatus: botStatus,
         hasQR: !!latestQR && botStatus !== 'open',
         qrDataUrl,
+        lastDisconnectCode,
+        lastDisconnectReason,
         disabledGroupsCount: HARDCODED_DISABLED_GROUPS.length
     });
 });
@@ -688,8 +692,19 @@ async function loadStatus(forceGroups) {
   const res = await fetch('/api/panel/status');
   const data = await res.json();
 
-  document.getElementById('connStatus').textContent =
-    data.connectionStatus === 'open' ? 'Connesso' : (data.hasQR ? 'Attesa QR' : 'In avvio');
+  let statusText = 'In avvio';
+  if (data.connectionStatus === 'open') {
+    statusText = 'Connesso';
+  } else if (data.hasQR) {
+    statusText = 'Attesa QR';
+  } else if (data.lastDisconnectCode === 401) {
+    statusText = 'Sessione scaduta (401)';
+  } else if (data.lastDisconnectCode === 440) {
+    statusText = 'Conflitto (440)';
+  } else if (data.connectionStatus === 'closed') {
+    statusText = data.lastDisconnectCode ? 'Disconnesso (' + data.lastDisconnectCode + ')' : 'Disconnesso';
+  }
+  document.getElementById('connStatus').textContent = statusText;
   document.getElementById('cmdCount').textContent = String(data.customCommands.length);
   document.getElementById('blkCount').textContent = String(data.phoneBlacklist.length);
   document.getElementById('remCount').textContent = String(data.activeReminders);
@@ -714,8 +729,18 @@ async function loadStatus(forceGroups) {
     setPollRate(2000);
   } else {
     qrCard.style.display = 'block';
-    qrTitle.textContent = 'Generazione QR Code in corso...';
-    qrHint.textContent = 'Attendi qualche secondo: il nuovo QR Code apparirà automaticamente qui sotto.';
+    if (data.lastDisconnectCode === 440) {
+      qrTitle.textContent = 'Conflitto sessione (440)';
+      qrHint.textContent = 'Un\\'altra copia del bot sta usando lo stesso numero WhatsApp. Chiudi l\\'altra istanza o premi Riavvia bot per un nuovo QR.';
+    } else if (data.lastDisconnectCode === 401) {
+      qrTitle.textContent = 'Sessione scaduta — nuovo QR in arrivo...';
+      qrHint.textContent = 'La vecchia sessione salvata non era più valida: pulizia automatica in corso.';
+    } else {
+      qrTitle.textContent = 'Generazione QR Code in corso...';
+      qrHint.textContent = data.lastDisconnectReason
+        ? ('Ultimo errore: ' + data.lastDisconnectReason + ' — nuovo tentativo automatico...')
+        : 'Attendi qualche secondo: il nuovo QR Code apparirà automaticamente qui sotto.';
+    }
     qrBox.style.display = 'none';
     setPollRate(1500);
   }
@@ -994,6 +1019,8 @@ async function startBot() {
         if (qr) {
             latestQR = qr;
             botStatus = "qr";
+            lastDisconnectCode = null;
+            lastDisconnectReason = "";
             const appUrl = process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
             console.log(`\n========================================`);
             console.log(`🔗 APRI QUESTO LINK PER IL QR CODE:`);
@@ -1006,18 +1033,39 @@ async function startBot() {
             latestQR = "";
             if (isManualRestarting) return;
             const statusCode = lastDisconnect?.error instanceof Boom ? lastDisconnect.error.output?.statusCode : lastDisconnect?.error?.output?.statusCode;
-            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-            console.log(`⚠️ Connessione chiusa. Codice: ${statusCode}. Riconnessione: ${shouldReconnect}`);
-            
-            if (shouldReconnect) {
+            const errMsg = lastDisconnect?.error?.message || "";
+            lastDisconnectCode = statusCode || null;
+            lastDisconnectReason = errMsg;
+
+            // Se la sessione salvata è scaduta / revocata (401), la puliamo subito e generiamo un nuovo QR code
+            if (statusCode === DisconnectReason.loggedOut) {
+                console.log('🧹 Sessione WhatsApp scaduta (401): pulizia auth_info_baileys e generazione nuovo QR Code...');
+                try {
+                    fs.rmSync('auth_info_baileys', { recursive: true, force: true });
+                    fs.mkdirSync('auth_info_baileys', { recursive: true });
+                } catch (err) {
+                    console.error('Errore durante la pulizia automatica di auth_info_baileys:', err);
+                }
                 if (reconnectTimer) clearTimeout(reconnectTimer);
                 reconnectTimer = setTimeout(() => {
                     reconnectTimer = null;
-                    startBot().catch((err) => console.error('Errore durante la riconnessione del bot:', err));
-                }, 5000);
+                    startBot().catch((err) => console.error('Errore durante la rigenerazione del QR:', err));
+                }, 1500);
+                return;
             }
+
+            const delayMs = statusCode === DisconnectReason.connectionReplaced ? 8000 : 5000;
+            console.log(`⚠️ Connessione chiusa. Codice: ${statusCode}. Riconnessione tra ${delayMs / 1000}s...`);
+
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                startBot().catch((err) => console.error('Errore durante la riconnessione del bot:', err));
+            }, delayMs);
         } else if (connection === 'open') {
             botStatus = "open";
+            lastDisconnectCode = null;
+            lastDisconnectReason = "";
             console.log('✅ Bot connesso e operativo con successo tramite QR Code!');
             console.log('🔒 Avvio sicuro: tutti i gruppi partono DISATTIVATI finché non riattivi manualmente un gruppo specifico.');
             latestQR = ""; // Pulisce il QR code una volta connesso con successo

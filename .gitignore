@@ -1,0 +1,8 @@
+node_modules/
+auth_info_baileys/
+.env
+bot_state.json
+bot_economy.json
+config_ai.json
+backup_bot.json
+*.log
