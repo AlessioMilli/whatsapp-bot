@@ -165,11 +165,12 @@ let dailyAutomationInterval = setInterval(() => {
     const now = new Date();
     const currentTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 
-    if (scheduleConfig.shutdownTime && currentTime === scheduleConfig.shutdownTime) {
-        for (let [gId, conf] of groupsConfig.entries()) {
-            if (!conf.isInactive) {
-                conf.isInactive = true;
-            }
+    for (let [gId, conf] of groupsConfig.entries()) {
+        if (!gId.endsWith('@g.us') || conf.isInactive) continue;
+        const targetShutdown = conf.shutdownTime || scheduleConfig.shutdownTime;
+        if (targetShutdown && currentTime === targetShutdown) {
+            conf.isInactive = true;
+            saveBotState();
         }
     }
     // Nessuna riattivazione automatica dei gruppi: ogni gruppo resta spento finché l'owner non lo riattiva manualmente.
@@ -249,6 +250,7 @@ function getGroupConfig(chatJid) {
             protectionEnabled: true,
             offlineMode: false,
             gamesEnabled: true,
+            shutdownTime: "",
             protectedUsers: new Set()
         });
     }
@@ -283,6 +285,7 @@ if (fs.existsSync(STATE_FILE)) {
                 // Sicurezza avvio Render: ogni riavvio mantiene tutti i gruppi disattivati fino ad attivazione manuale dell'owner
                 conf.isInactive = true;
                 conf.gamesEnabled = gConf.gamesEnabled !== undefined ? gConf.gamesEnabled : true;
+                conf.shutdownTime = (typeof gConf.shutdownTime === 'string' && /^\d{2}:\d{2}$/.test(gConf.shutdownTime)) ? gConf.shutdownTime : "";
                 if (gConf.linkWhitelist) {
                     conf.linkWhitelist = new Set(gConf.linkWhitelist);
                 }
@@ -316,6 +319,7 @@ function saveBotState() {
                 isLocked: conf.isLocked,
                 isInactive: conf.isInactive,
                 gamesEnabled: conf.gamesEnabled !== undefined ? conf.gamesEnabled : true,
+                shutdownTime: conf.shutdownTime || "",
                 linkWhitelist: Array.from(conf.linkWhitelist || []),
                 photoRestrictedUsers: Array.from(conf.photoRestrictedUsers),
                 protectedUsers: Array.from(conf.protectedUsers)
@@ -360,6 +364,11 @@ const isParent = (jid) => {
 const isProtected = (jid, config) => {
     return isOwner(jid) || config.protectedUsers.has(jid);
 };
+
+// ⚡ INVIO IMMEDIATO SENZA ATTESE (usato per comandi di moderazione urgenti come mute, kick, warn, lockgroup)
+async function sendInstantMessage(sock, chatJid, content, options = {}) {
+    return await sock.sendMessage(chatJid, typeof content === 'string' ? { text: content, ...options } : content);
+}
 
 // ⏱️ MOSTRA "STA SCRIVENDO" CON RITARDO DI ESATTAMENTE 2 SECONDI
 async function sendHumanMessage(sock, chatJid, content, options = {}) {
@@ -1547,7 +1556,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
             case 'mute': {
                 if (!targetMention) return true;
                 mutedUsers.add(targetMention);
-                await sendHumanMessage(sock, chatJid, `🔇 L'utente è stato mutato.`, { mentions: [targetMention] });
+                await sendInstantMessage(sock, chatJid, `🔇 L'utente è stato mutato.`, { mentions: [targetMention] });
                 return true;
             }
 
@@ -1557,14 +1566,14 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                 for (let u of mutedUsers) {
                     if (u === targetMention || u.split('@')[0] === targetClean) mutedUsers.delete(u);
                 }
-                await sendHumanMessage(sock, chatJid, `🔊 L'utente può tornare a scrivere.`, { mentions: [targetMention] });
+                await sendInstantMessage(sock, chatJid, `🔊 L'utente può tornare a scrivere.`, { mentions: [targetMention] });
                 return true;
             }
 
             case 'warn': {
                 if (!targetMention) return true;
                 if (isProtected(targetMention, config)) {
-                    await sendHumanMessage(sock, chatJid, `Non puoi ammonire un utente protetto! 🛡️`, { mentions: [targetMention] });
+                    await sendInstantMessage(sock, chatJid, `Non puoi ammonire un utente protetto! 🛡️`, { mentions: [targetMention] });
                     return true;
                 }
 
@@ -1572,11 +1581,11 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                 warnings.set(targetMention + chatJid, currentWarns);
 
                 if (currentWarns < 3) {
-                    await sendHumanMessage(sock, chatJid, `⚠ Avvertimento ${currentWarns}/3 registrato.`, { mentions: [targetMention] });
+                    await sendInstantMessage(sock, chatJid, `⚠ Avvertimento ${currentWarns}/3 registrato.`, { mentions: [targetMention] });
                 } else {
                     warnings.delete(targetMention + chatJid);
                     await sock.groupParticipantsUpdate(chatJid, [targetMention], "remove");
-                    await sendHumanMessage(sock, chatJid, `🚨 3 avvertimenti superati: utente espulso.`, { mentions: [targetMention] });
+                    await sendInstantMessage(sock, chatJid, `🚨 3 avvertimenti superati: utente espulso.`, { mentions: [targetMention] });
                 }
                 return true;
             }
@@ -1585,7 +1594,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
             case 'kick': {
                 if (!isGroup || !targetMention) return true;
                 await sock.groupParticipantsUpdate(chatJid, [targetMention], "remove");
-                await sendHumanMessage(sock, chatJid, `Utente rimosso con successo.`, { mentions: [targetMention] });
+                await sendInstantMessage(sock, chatJid, `Utente rimosso con successo.`, { mentions: [targetMention] });
                 return true;
             }
 
@@ -1596,7 +1605,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                 const participants = metadata.participants.filter(p => !p.admin && !isProtected(p.id, config)).map(p => p.id);
                 if (participants.length > 0) {
                     await sock.groupParticipantsUpdate(chatJid, participants, "remove");
-                    await sendHumanMessage(sock, chatJid, "🧹 Membri non admin rimossi.");
+                    await sendInstantMessage(sock, chatJid, "🧹 Membri non admin rimossi.");
                 }
                 return true;
             }
@@ -1624,7 +1633,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
             case 'quickdemote': {
                 if (!isGroup || !targetMention) return true;
                 await sock.groupParticipantsUpdate(chatJid, [targetMention], "demote");
-                await sendHumanMessage(sock, chatJid, `Poteri revocati.`, { mentions: [targetMention] });
+                await sendInstantMessage(sock, chatJid, `Poteri revocati.`, { mentions: [targetMention] });
                 return true;
             }
 
@@ -1633,7 +1642,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                 const targets = getAllMentionedJids();
                 if (targets.length > 0) {
                     await sock.groupParticipantsUpdate(chatJid, targets, "demote");
-                    await sendHumanMessage(sock, chatJid, `Admin multipli rimossi.`);
+                    await sendInstantMessage(sock, chatJid, `Admin multipli rimossi.`);
                 }
                 return true;
             }
@@ -1978,7 +1987,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                 if (!isOwner(sender, sock) || !isGroup) return true;
                 config.isLocked = true;
                 saveBotState();
-                await sendHumanMessage(sock, chatJid, "🔒 *Gruppo bloccato!* I messaggi dei non-owner verranno eliminati automaticamente.");
+                await sendInstantMessage(sock, chatJid, "🔒 *Gruppo bloccato!* I messaggi dei non-owner verranno eliminati automaticamente.");
                 return true;
             }
 
@@ -1986,7 +1995,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                 if (!isOwner(sender, sock) || !isGroup) return true;
                 config.isLocked = false;
                 saveBotState();
-                await sendHumanMessage(sock, chatJid, "🔓 *Gruppo sbloccato!* Tutti possono tornare a scrivere.");
+                await sendInstantMessage(sock, chatJid, "🔓 *Gruppo sbloccato!* Tutti possono tornare a scrivere.");
                 return true;
             }
 
@@ -2592,9 +2601,23 @@ export function isGroupInactive(groupId) {
     return !!getGroupConfig(target).isInactive;
 }
 
+export async function syncGroupsFromSocket(sock) {
+    if (!sock || typeof sock.groupFetchAllParticipating !== 'function') return 0;
+    const allGroups = await sock.groupFetchAllParticipating();
+    let count = 0;
+    for (const [gId, info] of Object.entries(allGroups || {})) {
+        if (!gId.endsWith('@g.us')) continue;
+        savedGroups.set(gId, { subject: info.subject || gId });
+        getGroupConfig(gId); // crea entry con isInactive: true se non presente
+        count++;
+    }
+    return count;
+}
+
 export function getPanelSnapshot() {
     const groups = [];
     for (const [id, conf] of groupsConfig.entries()) {
+        if (!id.endsWith('@g.us')) continue;
         const saved = savedGroups.get(id);
         groups.push({
             id,
@@ -2606,9 +2629,11 @@ export function getPanelSnapshot() {
             photoFilter: !!conf.photoFilter,
             welcomeEnabled: !!conf.welcomeEnabled,
             historyEnabled: !!conf.historyEnabled,
+            shutdownTime: conf.shutdownTime || "",
             linkWhitelist: Array.from(conf.linkWhitelist || [])
         });
     }
+    groups.sort((a, b) => a.subject.localeCompare(b.subject, 'it'));
     return {
         emergencyOff: !!global.emergencyOff,
         offlineMode: !!global.offlineMode,
@@ -2638,6 +2663,17 @@ export function toggleGroupActiveFromPanel(groupId, isInactive) {
     const target = groupId.endsWith('@g.us') ? groupId : `${groupId}@g.us`;
     const conf = getGroupConfig(target);
     conf.isInactive = !!isInactive;
+    saveBotState();
+    return true;
+}
+
+export function updateGroupScheduleFromPanel(groupId, shutdownTime) {
+    if (!groupId || typeof groupId !== 'string') return false;
+    const clean = String(shutdownTime || '').trim();
+    if (clean !== '' && !/^\d{2}:\d{2}$/.test(clean)) return false;
+    const target = groupId.endsWith('@g.us') ? groupId : `${groupId}@g.us`;
+    const conf = getGroupConfig(target);
+    conf.shutdownTime = clean;
     saveBotState();
     return true;
 }

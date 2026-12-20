@@ -8,10 +8,12 @@ import {
     execute as adminExecute,
     handleGroupParticipantsUpdate,
     isGroupInactive,
+    syncGroupsFromSocket,
     getPanelSnapshot,
     setEmergencyState,
     updateScheduleFromPanel,
     toggleGroupActiveFromPanel,
+    updateGroupScheduleFromPanel,
     setCustomCommandFromPanel,
     deleteCustomCommandFromPanel,
     addOwnerFromPanel,
@@ -80,7 +82,110 @@ function isGroupDisabled(chatJid) {
 // 1. Configurazione Server Express per UptimeRobot, Pagina QR e Pannello di Controllo
 const app = express();
 app.use(express.json());
+const publicDir = path.resolve('public');
+app.get('/manifest.webmanifest', (req, res) => {
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.sendFile(path.join(publicDir, 'manifest.webmanifest'));
+});
+app.get('/sw.js', (req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Service-Worker-Allowed', '/');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(path.join(publicDir, 'sw.js'));
+});
+app.use(express.static(publicDir));
 const PORT = process.env.PORT || 3000;
+
+const PWA_HEAD_TAGS = `
+<link rel="manifest" href="/manifest.webmanifest" />
+<meta name="theme-color" content="#0f1217" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Bot Panel" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+<link rel="icon" type="image/svg+xml" href="/icon.svg" />
+<link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />`;
+
+const PWA_INSTALL_UI = `
+<div id="offlineBanner" style="display:none; position:fixed; bottom:16px; left:16px; right:16px; max-width:360px; background:#d97706; color:#fff; padding:10px 14px; border-radius:10px; font-size:13px; font-weight:600; z-index:9998; box-shadow:0 8px 24px rgba(0,0,0,0.4);">
+  Offline — Verifica la connessione di rete.
+</div>
+<div id="installGuideModal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.65); z-index:9999; align-items:center; justify-content:center; padding:20px;">
+  <div style="background:#181c24; border:1px solid #2b313d; border-radius:14px; padding:22px; max-width:380px; width:100%; color:#f1f5f9; text-align:left;">
+    <h3 style="margin:0 0 10px; font-size:17px;">Installa l'app sul telefono</h3>
+    <p id="installGuideText" style="margin:0 0 16px; font-size:14px; color:#cbd5e1; line-height:1.5;"></p>
+    <button id="closeInstallGuide" type="button" style="width:100%; background:#22c55e; color:#052e16; border:0; border-radius:8px; padding:10px 14px; font-weight:700; cursor:pointer; font-size:14px;">Ho capito</button>
+  </div>
+</div>
+<script>
+(function() {
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function() {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(function() {});
+    });
+  }
+  const offlineBanner = document.getElementById('offlineBanner');
+  function syncOnline() {
+    if (offlineBanner) offlineBanner.style.display = navigator.onLine ? 'none' : 'block';
+  }
+  window.addEventListener('online', syncOnline);
+  window.addEventListener('offline', syncOnline);
+  syncOnline();
+
+  const btn = document.getElementById('installAppBtn');
+  const modal = document.getElementById('installGuideModal');
+  const guideText = document.getElementById('installGuideText');
+  const closeBtn = document.getElementById('closeInstallGuide');
+  if (closeBtn && modal) {
+    closeBtn.addEventListener('click', function() { modal.style.display = 'none'; });
+  }
+  if (!btn) return;
+
+  const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+  if (isStandalone) {
+    btn.style.display = 'none';
+    return;
+  }
+
+  let deferredPrompt = null;
+  const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const isAndroid = /android/i.test(navigator.userAgent);
+
+  window.addEventListener('beforeinstallprompt', function(e) {
+    e.preventDefault();
+    deferredPrompt = e;
+    btn.style.display = 'inline-flex';
+  });
+
+  window.addEventListener('appinstalled', function() {
+    deferredPrompt = null;
+    btn.style.display = 'none';
+  });
+
+  btn.addEventListener('click', async function() {
+    if (deferredPrompt) {
+      deferredPrompt.prompt();
+      try {
+        const res = await deferredPrompt.userChoice;
+        if (res && res.outcome === 'accepted') btn.style.display = 'none';
+      } catch (err) {}
+      deferredPrompt = null;
+      return;
+    }
+    if (modal && guideText) {
+      if (isIOS) {
+        guideText.innerHTML = '1. Tocca il pulsante <b>Condividi</b> in Safari.<br/>2. Scorri e scegli <b>Aggiungi alla schermata Home</b>.';
+      } else if (isAndroid) {
+        guideText.innerHTML = '1. Apri questa pagina in <b>Chrome</b> (fuori dall\\'anteprima).<br/>2. Tocca il menu <b>⋮</b> in alto a destra.<br/>3. Tocca <b>Installa app</b> o <b>Aggiungi a schermata Home</b>.';
+      } else {
+        guideText.innerHTML = 'Apri questa pagina direttamente in <b>Chrome</b> o <b>Edge</b> e clicca sull\\'icona di installazione nella barra degli indirizzi (o menu <b>⋮ → Installa app</b>).';
+      }
+      modal.style.display = 'flex';
+    }
+  });
+})();
+</script>`;
 
 // Stato connessione e ultimo QR code attivo
 let latestQR = "";
@@ -109,6 +214,7 @@ app.get('/', async (req, res) => {
         <head>
             <meta charset="utf-8" />
             <meta name="viewport" content="width=device-width, initial-scale=1" />
+            ${PWA_HEAD_TAGS}
             ${autoRefresh}
             <title>WhatsApp Bot</title>
             <style>
@@ -117,8 +223,8 @@ app.get('/', async (req, res) => {
                 h1 { margin: 0 0 8px; font-size: 24px; }
                 p { color: #9aa4b2; margin: 0 0 24px; font-size: 15px; }
                 .actions { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
-                a { display: inline-block; padding: 12px 20px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 14px; }
-                .primary { background: #22c55e; color: #052e16; }
+                a, button.action-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 12px 20px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 14px; cursor: pointer; }
+                .primary { background: #22c55e; color: #052e16; border: 0; }
                 .secondary { background: #262d3a; color: #f1f5f9; border: 1px solid #364052; }
             </style>
         </head>
@@ -130,8 +236,10 @@ app.get('/', async (req, res) => {
                 <div class="actions">
                     <a class="primary" href="/panel">Apri Pannello</a>
                     <a class="secondary" href="/qr">Pagina QR Code</a>
+                    <button id="installAppBtn" class="action-btn secondary" type="button">Installa app</button>
                 </div>
             </div>
+            ${PWA_INSTALL_UI}
         </body>
         </html>
     `);
@@ -143,6 +251,8 @@ app.get('/qr', async (req, res) => {
         return res.send(`
             <html>
                 <head>
+                    <meta name="viewport" content="width=device-width, initial-scale=1" />
+                    ${PWA_HEAD_TAGS}
                     <title>QR Code WhatsApp Bot</title>
                     <meta http-equiv="refresh" content="5">
                 </head>
@@ -150,6 +260,7 @@ app.get('/qr', async (req, res) => {
                     <h2>⏳ Nessun QR Code generato al momento o bot già connesso!</h2>
                     <p>Ricarica automatica ogni 5 secondi...</p>
                     <p><a href="/panel" style="color: #4ade80;">Vai al Pannello</a></p>
+                    ${PWA_INSTALL_UI}
                 </body>
             </html>
         `);
@@ -160,6 +271,8 @@ app.get('/qr', async (req, res) => {
         res.send(`
             <html>
                 <head>
+                    <meta name="viewport" content="width=device-width, initial-scale=1" />
+                    ${PWA_HEAD_TAGS}
                     <title>QR Code WhatsApp Bot</title>
                     <meta http-equiv="refresh" content="20">
                 </head>
@@ -171,6 +284,7 @@ app.get('/qr', async (req, res) => {
                     </div>
                     <p style="font-size: 12px; color: gray;">La pagina si aggiorna automaticamente per sicurezza.</p>
                     <p><a href="/panel" style="color: #4ade80;">Vai al Pannello</a></p>
+                    ${PWA_INSTALL_UI}
                 </body>
             </html>
         `);
@@ -180,11 +294,18 @@ app.get('/qr', async (req, res) => {
 });
 
 // --- API JSON PER IL PANNELLO WEB ---
-app.get('/api/panel/status', (req, res) => {
+app.get('/api/panel/status', async (req, res) => {
+    let qrDataUrl = '';
+    if (latestQR && botStatus !== 'open') {
+        try {
+            qrDataUrl = await QRCode.toDataURL(latestQR);
+        } catch (err) {}
+    }
     res.json({
         ...getPanelSnapshot(),
         connectionStatus: botStatus,
-        hasQR: !!latestQR,
+        hasQR: !!latestQR && botStatus !== 'open',
+        qrDataUrl,
         disabledGroupsCount: HARDCODED_DISABLED_GROUPS.length
     });
 });
@@ -204,6 +325,61 @@ app.post('/api/panel/group-toggle', (req, res) => {
     const { groupId, isInactive } = req.body || {};
     const ok = toggleGroupActiveFromPanel(groupId, isInactive);
     res.status(ok ? 200 : 400).json({ ok });
+});
+
+app.post('/api/panel/group-schedule', (req, res) => {
+    const { groupId, shutdownTime } = req.body || {};
+    const ok = updateGroupScheduleFromPanel(groupId, shutdownTime);
+    res.status(ok ? 200 : 400).json({ ok });
+});
+
+const groupPhotoCache = new Map(); // groupId -> { url: string|null, expiresAt: number }
+
+app.get('/api/panel/group-photo/:groupId', async (req, res) => {
+    const rawId = decodeURIComponent(req.params.groupId || '').trim();
+    if (!rawId) return res.status(400).end();
+    const target = rawId.endsWith('@g.us') ? rawId : `${rawId}@g.us`;
+    const now = Date.now();
+    const cached = groupPhotoCache.get(target);
+    if (cached && cached.expiresAt > now) {
+        if (!cached.url) return res.status(404).end();
+        res.setHeader('Cache-Control', 'public, max-age=1800');
+        return res.redirect(302, cached.url);
+    }
+    if (!activeSock || botStatus !== 'open') {
+        return res.status(404).end();
+    }
+    try {
+        const url = await activeSock.profilePictureUrl(target, 'preview');
+        if (url && url.startsWith('https://')) {
+            groupPhotoCache.set(target, { url, expiresAt: now + 60 * 60 * 1000 });
+            res.setHeader('Cache-Control', 'public, max-age=1800');
+            return res.redirect(302, url);
+        }
+    } catch (err) {}
+    groupPhotoCache.set(target, { url: null, expiresAt: now + 15 * 60 * 1000 });
+    return res.status(404).end();
+});
+
+app.post('/api/panel/refresh-groups', async (req, res) => {
+    if (!activeSock || botStatus !== 'open') {
+        return res.status(409).json({ ok: false, error: 'Bot non connesso a WhatsApp' });
+    }
+    try {
+        const count = await syncGroupsFromSocket(activeSock);
+        res.json({ ok: true, count });
+    } catch (err) {
+        res.status(500).json({ ok: false, error: 'Errore nel recupero dei gruppi' });
+    }
+});
+
+app.post('/api/panel/restart', (req, res) => {
+    const resetSession = req.body?.resetSession !== false;
+    if (isManualRestarting) {
+        return res.status(200).json({ ok: true, restarting: true, resetSession });
+    }
+    restartBotSession(resetSession);
+    res.json({ ok: true, restarting: true, resetSession });
 });
 
 app.post('/api/panel/command', (req, res) => {
@@ -234,6 +410,7 @@ app.get('/panel', (req, res) => {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+${PWA_HEAD_TAGS}
 <title>Pannello WhatsApp Bot</title>
 <style>
   * { box-sizing: border-box; }
@@ -262,11 +439,21 @@ app.get('/panel', (req, res) => {
 <div class="wrap">
   <header>
     <h1>Pannello di Controllo WhatsApp Bot</h1>
-    <div class="nav">
+    <div class="nav row" style="gap:10px;">
+      <button id="installAppBtn" class="secondary" type="button" style="padding:7px 12px; font-size:13px;">Installa app</button>
       <a href="/qr">QR Code</a>
       <a href="/">Stato</a>
     </div>
   </header>
+
+  <div class="card" id="qrCard" style="display:none; text-align:center;">
+    <h2 id="qrTitle">QR Code</h2>
+    <p class="muted" id="qrHint" style="margin-top:0;">Apri WhatsApp &gt; <b>Dispositivi collegati</b> &gt; <b>Collega un dispositivo</b> e scansiona il codice.</p>
+    <div id="qrBox" style="display:none; background:#fff; padding:14px; border-radius:12px; margin:12px auto; width:fit-content;">
+      <img id="qrImg" alt="QR Code WhatsApp" style="width:240px; height:240px; display:block;" />
+    </div>
+    <p style="margin:10px 0 0;"><a href="/qr" style="color:#9ae6b4; font-size:13px; text-decoration:none;">Apri pagina QR Code dedicata</a></p>
+  </div>
 
   <div class="grid">
     <div class="card">
@@ -288,10 +475,12 @@ app.get('/panel', (req, res) => {
   </div>
 
   <div class="card">
-    <h2>Controllo emergenza &amp; orari pausa automatica</h2>
+    <h2>Controllo emergenza, riavvio &amp; spegnimento globale</h2>
     <div class="row" style="margin-bottom: 14px;">
       <button id="emergencyBtn" class="danger" type="button">Attiva blocco emergenza</button>
+      <button id="restartBtn" class="secondary" type="button">Riavvia bot</button>
       <span class="muted" id="emergencyInfo"></span>
+      <span class="muted" id="restartInfo" style="display:none;"></span>
     </div>
     <p class="muted" style="margin-top:0;">All'avvio tutti i gruppi partono <b>disattivati</b>: il bot non disturba nessuno finché non attivi manualmente un gruppo specifico.</p>
     <form id="scheduleForm" class="row">
@@ -323,16 +512,179 @@ app.get('/panel', (req, res) => {
   </div>
 
   <div class="card">
-    <h2>Gruppi visti in questa sessione</h2>
+    <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
+      <h2 style="margin:0;">Gruppi visti in questa sessione</h2>
+      <button id="refreshGroupsBtn" class="secondary" type="button">Aggiorna gruppi</button>
+    </div>
+    <div style="position: relative; margin-bottom: 10px;">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="position:absolute; left:12px; top:50%; transform:translateY(-50%); pointer-events:none;">
+        <circle cx="11" cy="11" r="8"></circle>
+        <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+      </svg>
+      <input id="groupSearch" type="search" placeholder="Cerca gruppo per nome o ID..." style="width:100%; padding-left:38px;" />
+    </div>
+    <p class="muted" id="groupsInfo" style="display:none; margin: 0 0 8px;"></p>
     <ul id="groupList"></ul>
-    <p class="muted" id="noGroups" style="display:none;">Nessun gruppo ancora registrato in questa sessione.</p>
+    <p class="muted" id="noGroups" style="display:none;">Nessun gruppo trovato.</p>
   </div>
 </div>
 
 <script>
 let currentEmergency = false;
+let lastGroups = [];
 
-async function loadStatus() {
+function renderGroups() {
+  const groupList = document.getElementById('groupList');
+  const noGroups = document.getElementById('noGroups');
+  const query = (document.getElementById('groupSearch').value || '').trim().toLowerCase();
+  const filtered = lastGroups.filter(g =>
+    (g.subject || '').toLowerCase().includes(query) || (g.id || '').toLowerCase().includes(query)
+  );
+  groupList.innerHTML = '';
+  if (!filtered.length) {
+    noGroups.textContent = lastGroups.length
+      ? 'Nessun gruppo corrisponde alla ricerca.'
+      : 'Nessun gruppo ancora registrato in questa sessione.';
+    noGroups.style.display = 'block';
+    return;
+  }
+  noGroups.style.display = 'none';
+  filtered.forEach(g => {
+    const li = document.createElement('li');
+    li.style.flexWrap = 'wrap';
+    li.style.alignItems = 'center';
+
+    const left = document.createElement('div');
+    left.style.flex = '1';
+    left.style.minWidth = '200px';
+    left.style.display = 'flex';
+    left.style.alignItems = 'center';
+    left.style.gap = '12px';
+
+    const avatarWrap = document.createElement('div');
+    avatarWrap.style.width = '40px';
+    avatarWrap.style.height = '40px';
+    avatarWrap.style.minWidth = '40px';
+    avatarWrap.style.borderRadius = '50%';
+    avatarWrap.style.background = '#1e293b';
+    avatarWrap.style.border = '1px solid #334155';
+    avatarWrap.style.display = 'flex';
+    avatarWrap.style.alignItems = 'center';
+    avatarWrap.style.justifyContent = 'center';
+    avatarWrap.style.fontWeight = '700';
+    avatarWrap.style.fontSize = '15px';
+    avatarWrap.style.color = '#86efac';
+    avatarWrap.style.overflow = 'hidden';
+    avatarWrap.style.position = 'relative';
+
+    const initial = document.createElement('span');
+    const cleanSubject = String(g.subject || '').trim();
+    initial.textContent = cleanSubject ? Array.from(cleanSubject)[0].toUpperCase() : '#';
+    avatarWrap.appendChild(initial);
+
+    const img = document.createElement('img');
+    img.src = '/api/panel/group-photo/' + encodeURIComponent(g.id);
+    img.alt = '';
+    img.loading = 'lazy';
+    img.referrerPolicy = 'no-referrer';
+    img.style.width = '100%';
+    img.style.height = '100%';
+    img.style.objectFit = 'cover';
+    img.style.position = 'absolute';
+    img.style.inset = '0';
+    img.style.display = 'none';
+    img.onload = () => {
+      img.style.display = 'block';
+      initial.style.display = 'none';
+    };
+    img.onerror = () => {
+      img.remove();
+    };
+    avatarWrap.appendChild(img);
+
+    const textWrap = document.createElement('div');
+    textWrap.style.minWidth = '0';
+    const name = document.createElement('strong');
+    name.textContent = g.subject + ' ';
+    const state = document.createElement('span');
+    state.className = 'muted';
+    state.textContent = g.isInactive ? '(Disattivato)' : '(Attivo)';
+    textWrap.appendChild(name);
+    textWrap.appendChild(state);
+    if (g.shutdownTime) {
+      const sch = document.createElement('div');
+      sch.className = 'muted';
+      sch.style.marginTop = '2px';
+      sch.textContent = 'Spegnimento automatico impostato: ' + g.shutdownTime;
+      textWrap.appendChild(sch);
+    }
+
+    left.appendChild(avatarWrap);
+    left.appendChild(textWrap);
+
+    const controls = document.createElement('div');
+    controls.className = 'row';
+    controls.style.gap = '8px';
+
+    const timeInput = document.createElement('input');
+    timeInput.type = 'time';
+    timeInput.value = g.shutdownTime || '';
+    timeInput.title = 'Orario di disattivazione automatica per questo gruppo';
+    timeInput.style.padding = '7px 8px';
+
+    const saveTimeBtn = document.createElement('button');
+    saveTimeBtn.className = 'secondary';
+    saveTimeBtn.type = 'button';
+    saveTimeBtn.textContent = 'Salva ora';
+    saveTimeBtn.onclick = async () => {
+      await fetch('/api/panel/group-schedule', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ groupId: g.id, shutdownTime: timeInput.value })
+      });
+      loadStatus(true);
+    };
+
+    if (g.shutdownTime) {
+      const clearBtn = document.createElement('button');
+      clearBtn.className = 'secondary';
+      clearBtn.type = 'button';
+      clearBtn.textContent = 'Togli ora';
+      clearBtn.onclick = async () => {
+        await fetch('/api/panel/group-schedule', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ groupId: g.id, shutdownTime: '' })
+        });
+        loadStatus(true);
+      };
+      controls.appendChild(clearBtn);
+    }
+
+    const btn = document.createElement('button');
+    btn.className = g.isInactive ? '' : 'secondary';
+    btn.type = 'button';
+    btn.textContent = g.isInactive ? 'Riattiva' : 'Disattiva';
+    btn.onclick = async () => {
+      await fetch('/api/panel/group-toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ groupId: g.id, isInactive: !g.isInactive })
+      });
+      loadStatus(true);
+    };
+
+    controls.prepend(saveTimeBtn);
+    controls.prepend(timeInput);
+    controls.appendChild(btn);
+
+    li.appendChild(left);
+    li.appendChild(controls);
+    groupList.appendChild(li);
+  });
+}
+
+async function loadStatus(forceGroups) {
   const res = await fetch('/api/panel/status');
   const data = await res.json();
 
@@ -341,6 +693,32 @@ async function loadStatus() {
   document.getElementById('cmdCount').textContent = String(data.customCommands.length);
   document.getElementById('blkCount').textContent = String(data.phoneBlacklist.length);
   document.getElementById('remCount').textContent = String(data.activeReminders);
+
+  const qrCard = document.getElementById('qrCard');
+  const qrBox = document.getElementById('qrBox');
+  const qrImg = document.getElementById('qrImg');
+  const qrTitle = document.getElementById('qrTitle');
+  const qrHint = document.getElementById('qrHint');
+
+  if (data.connectionStatus === 'open') {
+    qrCard.style.display = 'none';
+    qrBox.style.display = 'none';
+    qrImg.removeAttribute('src');
+    setPollRate(10000);
+  } else if (data.hasQR && data.qrDataUrl) {
+    qrCard.style.display = 'block';
+    qrTitle.textContent = 'QR Code pronto per la scansione';
+    qrHint.textContent = 'Apri WhatsApp > Dispositivi collegati > Collega un dispositivo e scansiona il codice.';
+    qrImg.src = data.qrDataUrl;
+    qrBox.style.display = 'inline-block';
+    setPollRate(2000);
+  } else {
+    qrCard.style.display = 'block';
+    qrTitle.textContent = 'Generazione QR Code in corso...';
+    qrHint.textContent = 'Attendi qualche secondo: il nuovo QR Code apparirà automaticamente qui sotto.';
+    qrBox.style.display = 'none';
+    setPollRate(1500);
+  }
 
   currentEmergency = !!data.emergencyOff;
   const eBtn = document.getElementById('emergencyBtn');
@@ -406,39 +784,10 @@ async function loadStatus() {
     ownerList.appendChild(li);
   });
 
+  lastGroups = data.groups || [];
   const groupList = document.getElementById('groupList');
-  const noGroups = document.getElementById('noGroups');
-  groupList.innerHTML = '';
-  if (!data.groups.length) {
-    noGroups.style.display = 'block';
-  } else {
-    noGroups.style.display = 'none';
-    data.groups.forEach(g => {
-      const li = document.createElement('li');
-      const left = document.createElement('div');
-      const name = document.createElement('strong');
-      name.textContent = g.subject + ' ';
-      const state = document.createElement('span');
-      state.className = 'muted';
-      state.textContent = g.isInactive ? '(Disattivato)' : '(Attivo)';
-      left.appendChild(name);
-      left.appendChild(state);
-      const btn = document.createElement('button');
-      btn.className = g.isInactive ? '' : 'secondary';
-      btn.type = 'button';
-      btn.textContent = g.isInactive ? 'Riattiva' : 'Metti in pausa';
-      btn.onclick = async () => {
-        await fetch('/api/panel/group-toggle', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ groupId: g.id, isInactive: !g.isInactive })
-        });
-        loadStatus();
-      };
-      li.appendChild(left);
-      li.appendChild(btn);
-      groupList.appendChild(li);
-    });
+  if (forceGroups || !groupList.contains(document.activeElement)) {
+    renderGroups();
   }
 }
 
@@ -449,6 +798,62 @@ document.getElementById('emergencyBtn').onclick = async () => {
     body: JSON.stringify({ enabled: !currentEmergency })
   });
   loadStatus();
+};
+
+document.getElementById('restartBtn').onclick = async () => {
+  const btn = document.getElementById('restartBtn');
+  const info = document.getElementById('restartInfo');
+  const qrCard = document.getElementById('qrCard');
+  const qrBox = document.getElementById('qrBox');
+  const qrTitle = document.getElementById('qrTitle');
+  const qrHint = document.getElementById('qrHint');
+
+  btn.disabled = true;
+  info.style.display = 'inline';
+  info.textContent = 'Riavvio e generazione nuovo QR Code...';
+  qrCard.style.display = 'block';
+  qrBox.style.display = 'none';
+  qrTitle.textContent = 'Generazione nuovo QR Code in corso...';
+  qrHint.textContent = 'Attendi qualche secondo: il codice pronto per la scansione apparirà qui.';
+  qrCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  setPollRate(1500);
+
+  try {
+    await fetch('/api/panel/restart', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resetSession: true })
+    });
+    setTimeout(() => {
+      btn.disabled = false;
+      info.style.display = 'none';
+      loadStatus(true);
+    }, 1500);
+  } catch (e) {
+    info.textContent = 'Errore durante il riavvio.';
+    btn.disabled = false;
+  }
+};
+
+document.getElementById('groupSearch').addEventListener('input', renderGroups);
+
+document.getElementById('refreshGroupsBtn').onclick = async () => {
+  const info = document.getElementById('groupsInfo');
+  info.style.display = 'block';
+  info.textContent = 'Aggiornamento gruppi in corso...';
+  try {
+    const res = await fetch('/api/panel/refresh-groups', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) {
+      info.textContent = data.error || 'Impossibile aggiornare i gruppi.';
+    } else {
+      info.textContent = 'Trovati ' + data.count + ' gruppi.';
+      loadStatus(true);
+      setTimeout(() => { info.style.display = 'none'; }, 3000);
+    }
+  } catch (e) {
+    info.textContent = 'Errore di rete durante l\\'aggiornamento.';
+  }
 };
 
 document.getElementById('scheduleForm').onsubmit = async (e) => {
@@ -500,9 +905,20 @@ document.getElementById('ownerForm').onsubmit = async (e) => {
   loadStatus();
 };
 
+let pollTimer = null;
+let currentPollMs = 0;
+
+function setPollRate(ms) {
+  if (currentPollMs === ms && pollTimer) return;
+  currentPollMs = ms;
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(loadStatus, ms);
+}
+
 loadStatus();
-setInterval(loadStatus, 10000);
+setPollRate(10000);
 </script>
+${PWA_INSTALL_UI}
 </body>
 </html>`);
 });
@@ -515,6 +931,38 @@ const userCooldowns = new Map();
 const COOLDOWN_TIME = 5000;
 
 let reconnectTimer = null;
+let activeSock = null;
+let isManualRestarting = false;
+
+function restartBotSession(resetSession = false) {
+    isManualRestarting = true;
+    latestQR = "";
+    botStatus = "connecting";
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+    const prevSock = activeSock;
+    activeSock = null;
+    if (prevSock) {
+        try { prevSock.end(new Error('Manual restart from panel')); } catch (e) {}
+    }
+    if (resetSession) {
+        try {
+            fs.rmSync('auth_info_baileys', { recursive: true, force: true });
+            fs.mkdirSync('auth_info_baileys', { recursive: true });
+            console.log('🧹 Sessione precedente rimossa: generazione di un nuovo QR Code...');
+        } catch (err) {
+            console.error('Errore durante la pulizia di auth_info_baileys:', err);
+        }
+    }
+    console.log('🔄 Riavvio manuale della sessione WhatsApp richiesto dal pannello /panel...');
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        isManualRestarting = false;
+        startBot().catch((err) => console.error('Errore durante il riavvio del bot:', err));
+    }, 600);
+}
 
 async function startBot() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
@@ -534,11 +982,13 @@ async function startBot() {
         auth: state,
         printQRInTerminal: false
     });
+    activeSock = sock;
 
     sock.ev.on('creds.update', saveCreds);
 
     // Gestione della connessione e del QR Code tramite link web
     sock.ev.on('connection.update', async (update) => {
+        if (sock !== activeSock) return;
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
@@ -554,6 +1004,7 @@ async function startBot() {
         if (connection === 'close') {
             botStatus = "closed";
             latestQR = "";
+            if (isManualRestarting) return;
             const statusCode = lastDisconnect?.error instanceof Boom ? lastDisconnect.error.output?.statusCode : lastDisconnect?.error?.output?.statusCode;
             const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
             console.log(`⚠️ Connessione chiusa. Codice: ${statusCode}. Riconnessione: ${shouldReconnect}`);
@@ -570,6 +1021,7 @@ async function startBot() {
             console.log('✅ Bot connesso e operativo con successo tramite QR Code!');
             console.log('🔒 Avvio sicuro: tutti i gruppi partono DISATTIVATI finché non riattivi manualmente un gruppo specifico.');
             latestQR = ""; // Pulisce il QR code una volta connesso con successo
+            syncGroupsFromSocket(sock).catch(() => {});
         }
     });
 

@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "WhatsApp Bot Pannello",
+  "short_name": "Bot Panel",
+  "description": "Pannello di controllo, gestione gruppi e QR Code per il bot WhatsApp.",
+  "lang": "it",
+  "start_url": "/panel",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#0f1217",
+  "background_color": "#0f1217",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
