@@ -167,15 +167,12 @@ let dailyAutomationInterval = setInterval(() => {
 
     if (scheduleConfig.shutdownTime && currentTime === scheduleConfig.shutdownTime) {
         for (let [gId, conf] of groupsConfig.entries()) {
-            conf.isInactive = true;
+            if (!conf.isInactive) {
+                conf.isInactive = true;
+            }
         }
     }
-
-    if (scheduleConfig.startupTime && currentTime === scheduleConfig.startupTime) {
-        for (let [gId, conf] of groupsConfig.entries()) {
-            conf.isInactive = false;
-        }
-    }
+    // Nessuna riattivazione automatica dei gruppi: ogni gruppo resta spento finché l'owner non lo riattiva manualmente.
 }, 30000);
 
 const blacklist = new Set();
@@ -243,7 +240,7 @@ function getGroupConfig(chatJid) {
             cooldownTime: 4000,
             waitingForTagAll: new Set(),
             waitingForSetName: new Set(),
-            isInactive: false,
+            isInactive: true,
             isLocked: false,
             onlyAdminMode: false,
             welcomeEnabled: true,
@@ -283,7 +280,8 @@ if (fs.existsSync(STATE_FILE)) {
                 conf.welcomeEnabled = gConf.welcomeEnabled !== undefined ? gConf.welcomeEnabled : true;
                 conf.customWelcome = typeof gConf.customWelcome === 'string' ? gConf.customWelcome : "";
                 conf.isLocked = gConf.isLocked || false;
-                conf.isInactive = gConf.isInactive || false;
+                // Sicurezza avvio Render: ogni riavvio mantiene tutti i gruppi disattivati fino ad attivazione manuale dell'owner
+                conf.isInactive = true;
                 conf.gamesEnabled = gConf.gamesEnabled !== undefined ? gConf.gamesEnabled : true;
                 if (gConf.linkWhitelist) {
                     conf.linkWhitelist = new Set(gConf.linkWhitelist);
@@ -467,6 +465,21 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
 
         if (blacklist.has(sender) && !isOwner(sender, sock)) return true;
 
+        // 🔇 Se il gruppo è disattivato (default all'avvio), il bot resta completamente in silenzio:
+        // niente benvenuti, filtri, comandi personalizzati, giochi o messaggi di errore.
+        // L'owner può solo riattivare esplicitamente questo gruppo (o gestirlo con gruppo on/off, getjid, listagruppi).
+        if (isGroup && config.isInactive) {
+            if (!isOwner(sender, sock)) {
+                return true;
+            }
+            const rawText = (messageText || m.message?.conversation || m.message?.extendedTextMessage?.text || '').trim();
+            const rawFirst = rawText.split(/ +/)[0].toLowerCase();
+            const rawCmd = rawFirst.startsWith('!') ? rawFirst.slice(1) : rawFirst;
+            if (!['gruppo', 'listagruppi', 'getjid', 'stato', 'info'].includes(rawCmd)) {
+                return true;
+            }
+        }
+
         const getTargetJid = () => {
             let targetJid = m.message?.extendedTextMessage?.contextInfo?.participant || m.message?.extendedTextMessage?.contextInfo?.mentionedJid?.[0];
             if (!targetJid && messageText) {
@@ -633,13 +646,8 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
         if (isGroup && config.isInactive) {
             if (command === 'gruppo' && args[1]?.toLowerCase() === 'on' && isOwner(sender, sock)) {
                 config.isInactive = false;
-            } else {
-                if (!isOwner(sender, sock)) {
-                    if (cleanMessageText.startsWith('!') || ['commands', 'aiuto', 'menu', 'parla', 'ia', 'cerca', 'web'].includes(command)) {
-                        await sendHumanMessage(sock, chatJid, `🌙 Il bot è in pausa programmata e si riaccenderà automaticamente domani alle ${scheduleConfig.startupTime}!`);
-                    }
-                    return true;
-                }
+            } else if (!(isOwner(sender, sock) && ['gruppo', 'listagruppi', 'getjid', 'stato', 'info'].includes(command))) {
+                return true;
             }
         }
 
@@ -2270,7 +2278,12 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                 const action = args[1]?.toLowerCase();
                 const targetGroupArg = args[2] || args.slice(2).join(' ');
 
-                if (targetGroupArg && (action === 'off' || action === 'on')) {
+                if (action !== 'on' && action !== 'off') {
+                    await sendHumanMessage(sock, chatJid, "⚠️ Uso corretto:\n• `gruppo on` / `gruppo off` (nel gruppo)\n• `gruppo on <ID_gruppo>` / `gruppo off <ID_gruppo>` (anche in chat privata)");
+                    return true;
+                }
+
+                if (targetGroupArg) {
                     let targetChatJid = targetGroupArg.trim();
                     if (!targetChatJid.endsWith('@g.us')) targetChatJid += '@g.us';
 
@@ -2284,7 +2297,9 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                 if (isGroup) {
                     config.isInactive = (action === 'off');
                     saveBotState();
-                    await sendHumanMessage(sock, chatJid, `🤖 Bot ${action === 'off' ? 'disattivato' : 'riattivato'} in questo gruppo.`);
+                    await sendHumanMessage(sock, chatJid, `🤖 Bot ${action === 'off' ? 'disattivato' : 'riattivato'} solo in questo gruppo.`);
+                } else {
+                    await sendHumanMessage(sock, chatJid, "⚠️ In chat privata specifica l'ID del gruppo: `gruppo on <ID_gruppo>` oppure `gruppo off <ID_gruppo>`.");
                 }
                 return true;
             }
@@ -2311,8 +2326,8 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                     `• Blocco emergenza: ${global.emergencyOff ? '🚨 Attivo' : '✅ No'}\n` +
                     `• Modalità assente: ${global.offlineMode ? '🌙 Attiva' : '☀️ Online'}\n` +
                     `• Log comandi critici: ${global.commandLogEnabled ? '✅ Attivo' : '❌ Off'}\n` +
-                    `• Pausa automatica: ${scheduleConfig.shutdownTime} → ${scheduleConfig.startupTime}\n` +
-                    `• Gruppi tracciati: ${activeGroups} attivi, ${pausedGroups} in pausa (${disabledList.length} bloccati fissi)\n` +
+                    `• Pausa automatica: spegnimento alle ${scheduleConfig.shutdownTime} (riattivazione sempre manuale)\n` +
+                    `• Gruppi tracciati: ${activeGroups} attivi, ${pausedGroups} disattivati (${disabledList.length} bloccati fissi)\n` +
                     `• Co-owner registrati: ${global.extraOwners.size}\n` +
                     `• Comandi personalizzati: ${customCommands.size}\n` +
                     `• Numeri in blacklist: ${loadPhoneBlacklist().length}\n` +
@@ -2431,7 +2446,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                         const conf = getGroupConfig(g.id);
                         const stato = disabledList.includes(g.id)
                             ? '🚫 Bloccato fisso'
-                            : (conf.isLocked ? '🔒 Chiuso' : (conf.isInactive ? '🌙 In pausa' : '✅ Attivo'));
+                            : (conf.isInactive ? '⏸️ Disattivato (usa gruppo on)' : (conf.isLocked ? '🔒 Chiuso' : '✅ Attivo'));
                         out += `${idx + 1}. *${g.subject}*\n   Stato: ${stato}\n   ID: \`${g.id}\`\n\n`;
                     });
                     await sendHumanMessage(sock, chatJid, out.trim());
@@ -2571,6 +2586,12 @@ export async function handleGroupParticipantsUpdate(sock, update) {
 }
 
 // --- HELPER ESPORTATI PER IL PANNELLO WEB EXPRESS ---
+export function isGroupInactive(groupId) {
+    if (!groupId || typeof groupId !== 'string') return true;
+    const target = groupId.endsWith('@g.us') ? groupId : `${groupId}@g.us`;
+    return !!getGroupConfig(target).isInactive;
+}
+
 export function getPanelSnapshot() {
     const groups = [];
     for (const [id, conf] of groupsConfig.entries()) {

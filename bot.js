@@ -7,6 +7,7 @@ import QRCode from 'qrcode';
 import {
     execute as adminExecute,
     handleGroupParticipantsUpdate,
+    isGroupInactive,
     getPanelSnapshot,
     setEmergencyState,
     updateScheduleFromPanel,
@@ -273,9 +274,10 @@ app.get('/panel', (req, res) => {
       <button id="emergencyBtn" class="danger" type="button">Attiva blocco emergenza</button>
       <span class="muted" id="emergencyInfo"></span>
     </div>
+    <p class="muted" style="margin-top:0;">All'avvio tutti i gruppi partono <b>disattivati</b>: il bot non disturba nessuno finché non attivi manualmente un gruppo specifico.</p>
     <form id="scheduleForm" class="row">
-      <label class="muted">Spegnimento <input type="time" id="shutdownTime" required /></label>
-      <label class="muted">Riaccensione <input type="time" id="startupTime" required /></label>
+      <label class="muted">Spegnimento automatico <input type="time" id="shutdownTime" required /></label>
+      <label class="muted">Orario promemoria <input type="time" id="startupTime" required /></label>
       <button type="submit">Salva orari</button>
     </form>
   </div>
@@ -530,6 +532,7 @@ async function startBot() {
         } else if (connection === 'open') {
             botStatus = "open";
             console.log('✅ Bot connesso e operativo con successo tramite QR Code!');
+            console.log('🔒 Avvio sicuro: tutti i gruppi partono DISATTIVATI finché non riattivi manualmente un gruppo specifico.');
             latestQR = ""; // Pulisce il QR code una volta connesso con successo
         }
     });
@@ -537,8 +540,8 @@ async function startBot() {
     // Ascolto degli eventi sui partecipanti (blacklist al rientro + benvenuto automatico)
     sock.ev.on('group-participants.update', async (event) => {
         try {
-            // 🛑 SE IL GRUPPO È BLOCCATO, NON INVIA MAI IL BENVENUTO
-            if (isGroupDisabled(event.id)) {
+            // 🛑 SE IL GRUPPO È BLOCCATO O NON ANCORA ATTIVATO MANUALMENTE, RESTA COMPLETAMENTE IN SILENZIO
+            if (isGroupDisabled(event.id) || isGroupInactive(event.id)) {
                 return;
             }
 
