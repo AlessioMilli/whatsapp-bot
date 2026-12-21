@@ -57,9 +57,17 @@ const HARDCODED_DISABLED_GROUPS = [
     "120363428799360923@g.us"
 ];
 
+// Gruppi sbloccati manualmente dal pannello nella sessione corrente (si azzera a ogni riavvio)
+const manuallyUnlockedGroups = new Set();
+
 // Funzione di verifica per controllare se un gruppo è bloccato
 function isGroupDisabled(chatJid) {
     if (!chatJid) return false;
+
+    // Se l'owner lo ha riattivato manualmente dal pannello in questa sessione, consenti
+    if (manuallyUnlockedGroups.has(chatJid)) {
+        return false;
+    }
     
     // Controlla nella lista di sicurezza interna
     if (HARDCODED_DISABLED_GROUPS.includes(chatJid)) {
@@ -295,6 +303,17 @@ app.get('/qr', async (req, res) => {
     }
 });
 
+function hasSavedSession() {
+    try {
+        const credsPath = path.join('auth_info_baileys', 'creds.json');
+        if (!fs.existsSync(credsPath)) return false;
+        const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        return Boolean(creds && (creds.registered === true || creds.me?.id));
+    } catch (e) {
+        return false;
+    }
+}
+
 // --- API JSON PER IL PANNELLO WEB ---
 app.get('/api/panel/status', async (req, res) => {
     let qrDataUrl = '';
@@ -307,6 +326,7 @@ app.get('/api/panel/status', async (req, res) => {
         ...getPanelSnapshot(),
         connectionStatus: botStatus,
         hasQR: !!latestQR && botStatus !== 'open',
+        hasSavedSession: hasSavedSession(),
         qrDataUrl,
         lastDisconnectCode,
         lastDisconnectReason,
@@ -327,8 +347,21 @@ app.post('/api/panel/schedule', (req, res) => {
 
 app.post('/api/panel/group-toggle', (req, res) => {
     const { groupId, isInactive } = req.body || {};
-    const ok = toggleGroupActiveFromPanel(groupId, isInactive);
-    res.status(ok ? 200 : 400).json({ ok });
+    if (!groupId || typeof groupId !== 'string' || !groupId.trim()) {
+        return res.status(400).json({ ok: false, error: 'ID gruppo non valido' });
+    }
+    const target = groupId.trim().endsWith('@g.us') ? groupId.trim() : `${groupId.trim()}@g.us`;
+    const nextInactive = Boolean(isInactive);
+    if (nextInactive) {
+        manuallyUnlockedGroups.delete(target);
+    } else {
+        manuallyUnlockedGroups.add(target);
+    }
+    const ok = toggleGroupActiveFromPanel(target, nextInactive);
+    if (!ok) {
+        return res.status(400).json({ ok: false, error: 'Impossibile aggiornare il gruppo' });
+    }
+    res.json({ ok: true, groupId: target, isInactive: nextInactive });
 });
 
 app.post('/api/panel/group-schedule', (req, res) => {
@@ -378,12 +411,13 @@ app.post('/api/panel/refresh-groups', async (req, res) => {
 });
 
 app.post('/api/panel/restart', (req, res) => {
-    const resetSession = req.body?.resetSession !== false;
+    const resetSession = req.body?.resetSession === true;
+    const willReconnect = !resetSession && hasSavedSession();
     if (isManualRestarting) {
-        return res.status(200).json({ ok: true, restarting: true, resetSession });
+        return res.status(200).json({ ok: true, restarting: true, resetSession, willReconnect });
     }
     restartBotSession(resetSession);
-    res.json({ ok: true, restarting: true, resetSession });
+    res.json({ ok: true, restarting: true, resetSession, willReconnect });
 });
 
 app.post('/api/panel/command', (req, res) => {
@@ -483,6 +517,7 @@ ${PWA_HEAD_TAGS}
     <div class="row" style="margin-bottom: 14px;">
       <button id="emergencyBtn" class="danger" type="button">Attiva blocco emergenza</button>
       <button id="restartBtn" class="secondary" type="button">Riavvia bot</button>
+      <button id="newQrBtn" class="secondary" type="button" title="Cancella la sessione salvata e genera un nuovo QR Code">Nuovo QR Code</button>
       <span class="muted" id="emergencyInfo"></span>
       <span class="muted" id="restartInfo" style="display:none;"></span>
     </div>
@@ -641,12 +676,32 @@ function renderGroups() {
     saveTimeBtn.type = 'button';
     saveTimeBtn.textContent = 'Salva ora';
     saveTimeBtn.onclick = async () => {
-      await fetch('/api/panel/group-schedule', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ groupId: g.id, shutdownTime: timeInput.value })
-      });
-      loadStatus(true);
+      const info = document.getElementById('groupsInfo');
+      saveTimeBtn.disabled = true;
+      saveTimeBtn.textContent = 'Salvataggio...';
+      try {
+        const res = await fetch('/api/panel/group-schedule', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ groupId: g.id, shutdownTime: timeInput.value })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (info) {
+          info.style.display = 'block';
+          info.textContent = res.ok && data.ok
+            ? 'Orario salvato per "' + g.subject + '".'
+            : 'Errore: orario non valido o non salvato.';
+        }
+        await loadStatus(true);
+      } catch (e) {
+        if (info) {
+          info.style.display = 'block';
+          info.textContent = 'Errore di rete durante il salvataggio dell’orario.';
+        }
+      } finally {
+        saveTimeBtn.disabled = false;
+        saveTimeBtn.textContent = 'Salva ora';
+      }
     };
 
     if (g.shutdownTime) {
@@ -655,12 +710,29 @@ function renderGroups() {
       clearBtn.type = 'button';
       clearBtn.textContent = 'Togli ora';
       clearBtn.onclick = async () => {
-        await fetch('/api/panel/group-schedule', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ groupId: g.id, shutdownTime: '' })
-        });
-        loadStatus(true);
+        const info = document.getElementById('groupsInfo');
+        clearBtn.disabled = true;
+        try {
+          const res = await fetch('/api/panel/group-schedule', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ groupId: g.id, shutdownTime: '' })
+          });
+          if (info) {
+            info.style.display = 'block';
+            info.textContent = res.ok
+              ? 'Orario rimosso per "' + g.subject + '".'
+              : 'Errore durante la rimozione dell’orario.';
+          }
+          await loadStatus(true);
+        } catch (e) {
+          if (info) {
+            info.style.display = 'block';
+            info.textContent = 'Errore di rete durante la rimozione dell’orario.';
+          }
+        } finally {
+          clearBtn.disabled = false;
+        }
       };
       controls.appendChild(clearBtn);
     }
@@ -670,12 +742,36 @@ function renderGroups() {
     btn.type = 'button';
     btn.textContent = g.isInactive ? 'Riattiva' : 'Disattiva';
     btn.onclick = async () => {
-      await fetch('/api/panel/group-toggle', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ groupId: g.id, isInactive: !g.isInactive })
-      });
-      loadStatus(true);
+      const info = document.getElementById('groupsInfo');
+      const targetInactive = !g.isInactive;
+      const originalText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = targetInactive ? 'Disattivazione...' : 'Riattivazione...';
+      try {
+        const res = await fetch('/api/panel/group-toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ groupId: g.id, isInactive: targetInactive })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || 'Impossibile aggiornare il gruppo');
+        }
+        if (info) {
+          info.style.display = 'block';
+          info.textContent = targetInactive
+            ? '⏸️ Gruppo "' + g.subject + '" disattivato.'
+            : '✅ Gruppo "' + g.subject + '" riattivato e pronto!';
+        }
+        await loadStatus(true);
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = originalText;
+        if (info) {
+          info.style.display = 'block';
+          info.textContent = 'Errore: ' + (e?.message || 'impossibile cambiare stato al gruppo.');
+        }
+      }
     };
 
     controls.prepend(saveTimeBtn);
@@ -735,6 +831,11 @@ async function loadStatus(forceGroups) {
     } else if (data.lastDisconnectCode === 401) {
       qrTitle.textContent = 'Sessione scaduta — nuovo QR in arrivo...';
       qrHint.textContent = 'La vecchia sessione salvata non era più valida: pulizia automatica in corso.';
+    } else if (data.hasSavedSession) {
+      qrTitle.textContent = 'Riconnessione automatica in corso...';
+      qrHint.textContent = data.lastDisconnectReason
+        ? ('Ultimo errore: ' + data.lastDisconnectReason + ' — riconnessione con la sessione salvata...')
+        : 'Sessione WhatsApp ancora salvata: riavvio automatico senza riscansionare il QR Code.';
     } else {
       qrTitle.textContent = 'Generazione QR Code in corso...';
       qrHint.textContent = data.lastDisconnectReason
@@ -825,40 +926,60 @@ document.getElementById('emergencyBtn').onclick = async () => {
   loadStatus();
 };
 
-document.getElementById('restartBtn').onclick = async () => {
-  const btn = document.getElementById('restartBtn');
+async function triggerBotRestart(resetSession) {
+  const restartBtn = document.getElementById('restartBtn');
+  const newQrBtn = document.getElementById('newQrBtn');
   const info = document.getElementById('restartInfo');
   const qrCard = document.getElementById('qrCard');
   const qrBox = document.getElementById('qrBox');
   const qrTitle = document.getElementById('qrTitle');
   const qrHint = document.getElementById('qrHint');
 
-  btn.disabled = true;
+  restartBtn.disabled = true;
+  if (newQrBtn) newQrBtn.disabled = true;
   info.style.display = 'inline';
-  info.textContent = 'Riavvio e generazione nuovo QR Code...';
-  qrCard.style.display = 'block';
-  qrBox.style.display = 'none';
-  qrTitle.textContent = 'Generazione nuovo QR Code in corso...';
-  qrHint.textContent = 'Attendi qualche secondo: il codice pronto per la scansione apparirà qui.';
-  qrCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  info.textContent = resetSession
+    ? 'Pulizia sessione e generazione nuovo QR Code...'
+    : 'Riavvio in corso (riconnessione automatica senza QR)...';
+  if (resetSession) {
+    qrCard.style.display = 'block';
+    qrBox.style.display = 'none';
+    qrTitle.textContent = 'Generazione nuovo QR Code in corso...';
+    qrHint.textContent = 'Attendi qualche secondo: il codice pronto per la scansione apparirà qui.';
+    qrCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
   setPollRate(1500);
 
   try {
-    await fetch('/api/panel/restart', {
+    const res = await fetch('/api/panel/restart', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ resetSession: true })
+      body: JSON.stringify({ resetSession })
     });
+    const data = await res.json().catch(() => ({}));
+    if (!resetSession && data.willReconnect === false) {
+      info.textContent = 'Nessuna sessione salvata: generazione QR Code...';
+      qrCard.style.display = 'block';
+      qrBox.style.display = 'none';
+      qrTitle.textContent = 'Generazione QR Code in corso...';
+      qrHint.textContent = 'Collega il dispositivo una volta: ai prossimi riavvii si riconnetterà in automatico.';
+      qrCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
     setTimeout(() => {
-      btn.disabled = false;
+      restartBtn.disabled = false;
+      if (newQrBtn) newQrBtn.disabled = false;
       info.style.display = 'none';
       loadStatus(true);
     }, 1500);
   } catch (e) {
     info.textContent = 'Errore durante il riavvio.';
-    btn.disabled = false;
+    restartBtn.disabled = false;
+    if (newQrBtn) newQrBtn.disabled = false;
   }
-};
+}
+
+document.getElementById('restartBtn').onclick = () => triggerBotRestart(false);
+document.getElementById('newQrBtn').onclick = () => triggerBotRestart(true);
 
 document.getElementById('groupSearch').addEventListener('input', renderGroups);
 
@@ -962,6 +1083,8 @@ let isManualRestarting = false;
 function restartBotSession(resetSession = false) {
     isManualRestarting = true;
     latestQR = "";
+    lastDisconnectCode = null;
+    lastDisconnectReason = "";
     botStatus = "connecting";
     if (reconnectTimer) {
         clearTimeout(reconnectTimer);

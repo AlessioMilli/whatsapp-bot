@@ -2,6 +2,7 @@ import { DisconnectReason, downloadMediaMessage } from '@whiskeysockets/baileys'
 import { GoogleGenAI } from '@google/genai';
 import fs from 'fs';
 import { executeEconomy, ECONOMY_MENU_SECTION } from './economy.js';
+import { handleProfanityMessage, executeProfanityCommand } from './profanity.js';
 
 // 📂 Percorsi dei file di database locale
 const PHONE_BLACKLIST_FILE = './phone_blacklist.json';
@@ -250,6 +251,8 @@ function getGroupConfig(chatJid) {
             protectionEnabled: true,
             offlineMode: false,
             gamesEnabled: true,
+            profanityFilter: true,
+            profanityAction: 'entrambi',
             shutdownTime: "",
             protectedUsers: new Set()
         });
@@ -285,6 +288,8 @@ if (fs.existsSync(STATE_FILE)) {
                 // Sicurezza avvio Render: ogni riavvio mantiene tutti i gruppi disattivati fino ad attivazione manuale dell'owner
                 conf.isInactive = true;
                 conf.gamesEnabled = gConf.gamesEnabled !== undefined ? gConf.gamesEnabled : true;
+                conf.profanityFilter = gConf.profanityFilter !== undefined ? gConf.profanityFilter : true;
+                conf.profanityAction = ['avvisa', 'cancella', 'entrambi'].includes(gConf.profanityAction) ? gConf.profanityAction : 'entrambi';
                 conf.shutdownTime = (typeof gConf.shutdownTime === 'string' && /^\d{2}:\d{2}$/.test(gConf.shutdownTime)) ? gConf.shutdownTime : "";
                 if (gConf.linkWhitelist) {
                     conf.linkWhitelist = new Set(gConf.linkWhitelist);
@@ -319,6 +324,8 @@ function saveBotState() {
                 isLocked: conf.isLocked,
                 isInactive: conf.isInactive,
                 gamesEnabled: conf.gamesEnabled !== undefined ? conf.gamesEnabled : true,
+                profanityFilter: conf.profanityFilter !== undefined ? conf.profanityFilter : true,
+                profanityAction: ['avvisa', 'cancella', 'entrambi'].includes(conf.profanityAction) ? conf.profanityAction : 'entrambi',
                 shutdownTime: conf.shutdownTime || "",
                 linkWhitelist: Array.from(conf.linkWhitelist || []),
                 photoRestrictedUsers: Array.from(conf.photoRestrictedUsers),
@@ -621,7 +628,8 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
             'checkadmin', 'editgroup', 'approva', 'addmember', 'history', 'invitelink',
             'setname', 'lockinfo', 'unlockinfo', 'link', 'linkallow', 'linkblock', 'linklist',
             'antiphoto', 'cooldown', 'welcome', 'protezione', 'setwelcome', 'lockgroup',
-            'unlockgroup', 'tagall', 'tutti', 'top', 'stats', 'ripeti', 'flood', 'riassumi'
+            'unlockgroup', 'tagall', 'tutti', 'top', 'stats', 'ripeti', 'flood', 'riassumi',
+            'antibestemmia'
         ];
         if (!isGroup && GROUP_ONLY_COMMANDS.includes(command)) {
             await sendHumanMessage(sock, chatJid, "⛔ *Errore di sistema:* Non puoi usare questo comando in chat privata. I comandi dedicati ai gruppi funzionano esclusivamente all'interno di un gruppo.");
@@ -697,6 +705,36 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                 await sendHumanMessage(sock, chatJid, `⚠ Non puoi inviare link esterni in questo gruppo se prima non chiedi il permesso`);
                 return true;
             }
+        }
+
+        // Gestione comando antibestemmia PRIMA del filtro automatico (per permettere aggiungi/rimuovi)
+        const handledByProfanityCmd = await executeProfanityCommand(command, {
+            sock,
+            chatJid,
+            sender,
+            isGroup,
+            args,
+            isOwner,
+            config,
+            sendInstantMessage,
+            saveBotState
+        });
+        if (handledByProfanityCmd) return true;
+
+        // Controllo automatico bestemmie e parolacce nei gruppi attivi
+        if (isGroup && config.profanityFilter && command !== 'antibestemmia') {
+            const blockedProfanity = await handleProfanityMessage({
+                sock,
+                m,
+                chatJid,
+                sender,
+                messageText: cleanMessageText,
+                isGroup,
+                isOwner,
+                config,
+                sendInstantMessage
+            });
+            if (blockedProfanity) return true;
         }
 
         if (targetMention && isProtected(targetMention, config) && ['mute', 'warn', 'kick', 'rimuovi', 'demuovi', 'quickdemote', 'multidemote', 'clearsender', 'cleardue'].includes(command)) {
@@ -1029,6 +1067,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
 `- linkblock <dominio> — Rimuove un dominio dalla whitelist\n\n` +
 `- linklist — Mostra i domini consentiti\n\n` +
 `- antiphoto on/off [@utente] — Blocco automatico foto (globale o utente)\n\n` +
+`- antibestemmia [on/off | modo | aggiungi | rimuovi | lista] — Rileva e gestisce bestemmie e parolacce nel gruppo\n\n` +
 `- cooldown on/off — Limite antispam tra comandi\n\n` +
 `- welcome on/off — Gestisce il messaggio di benvenuto\n\n` +
 `- protezione on/off @utente — Protegge o sblocca un utente da sanzioni\n\n` +

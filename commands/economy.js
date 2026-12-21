@@ -5,6 +5,7 @@ const ECONOMY_FILE = './bot_economy.json';
 const DAILY_COOLDOWN = 24 * 60 * 60 * 1000; // 24 ore
 const WORK_COOLDOWN = 5 * 60 * 1000;        // 5 minuti
 const ROB_COOLDOWN = 10 * 60 * 1000;        // 10 minuti
+const POLICE_RESCUE_WINDOW = 30 * 60 * 1000; // 30 minuti per chiamare la polizia
 const QUIZ_TIMEOUT = 2 * 60 * 1000;         // 2 minuti
 
 const JOBS = [
@@ -59,7 +60,7 @@ const QUIZ_QUESTIONS = [
 ];
 
 // Stato in memoria + salvataggio locale JSON
-let economyData = { users: {}, robProtected: [] };
+let economyData = { users: {}, robProtected: [], recentRobberies: {} };
 const activeQuizzes = new Map(); // chatJid -> { q, o, a, reward, expiresAt }
 
 function loadEconomy() {
@@ -69,7 +70,8 @@ function loadEconomy() {
             if (parsed && typeof parsed.users === 'object') {
                 economyData = {
                     users: parsed.users,
-                    robProtected: Array.isArray(parsed.robProtected) ? parsed.robProtected : []
+                    robProtected: Array.isArray(parsed.robProtected) ? parsed.robProtected : [],
+                    recentRobberies: (parsed.recentRobberies && typeof parsed.recentRobberies === 'object') ? parsed.recentRobberies : {}
                 };
             }
         }
@@ -141,6 +143,7 @@ export const ECONOMY_COMMANDS = [
     'daily',
     'lavora',
     'rapina',
+    'polizia',
     'deposita',
     'preleva',
     'paga',
@@ -159,6 +162,7 @@ export const ECONOMY_MENU_SECTION =
 `- daily — Riscatta il bonus giornaliero (ogni 24 ore)\n\n` +
 `- lavora — Svolgi un lavoro casuale e guadagna monete finte\n\n` +
 `- rapina @utente — Tenta una rapina nel gruppo (occhio alla polizia e a protezione-rapina!)\n\n` +
+`- polizia @utente (o <numero>) — Chiama la polizia per salvare chi è stato rapinato (entro 30 min)\n\n` +
 `- protezione-rapina [on/off] @utente — Protegge o sblocca un utente dalle rapine in gruppi e chat privata (solo owner)\n\n` +
 `- deposita [somma | tutto] — Metti le monete al sicuro in banca\n\n` +
 `- preleva [somma | tutto] — Preleva le monete dalla banca\n\n` +
@@ -390,11 +394,21 @@ export async function executeEconomy(command, ctx) {
                 const stolen = randInt(50, maxSteal);
                 victim.wallet = Math.max(0, victim.wallet - stolen);
                 user.wallet += stolen;
+                if (!economyData.recentRobberies || typeof economyData.recentRobberies !== 'object') {
+                    economyData.recentRobberies = {};
+                }
+                economyData.recentRobberies[victimKey] = {
+                    robberKey: userKey,
+                    victimKey,
+                    amount: stolen,
+                    ts: now,
+                    rescued: false
+                };
                 saveEconomy();
                 await sendHumanMessage(
                     sock,
                     chatJid,
-                    `🦹 *Rapina riuscita!* @${userKey.split('@')[0]} ha rubato *${formatCoins(stolen)}* a @${victimKey.split('@')[0]}!`,
+                    `🦹 *Rapina riuscita!* @${userKey.split('@')[0]} ha rubato *${formatCoins(stolen)}* a @${victimKey.split('@')[0]}!\n\n🚓 Qualcuno può intervenire entro 30 minuti con: \`polizia @${victimKey.split('@')[0]}\` (o il numero).`,
                     { mentions: [userKey, victimKey] }
                 );
             } else {
@@ -408,6 +422,134 @@ export async function executeEconomy(command, ctx) {
                     { mentions: [userKey] }
                 );
             }
+            return true;
+        }
+
+        case 'polizia': {
+            if (!economyData.recentRobberies || typeof economyData.recentRobberies !== 'object') {
+                economyData.recentRobberies = {};
+            }
+
+            // Determina la vittima da @menzione oppure numero di telefono
+            let rawVictim = targetMention || null;
+            if (!rawVictim) {
+                const restDigits = args.slice(1).join('').replace(/[^0-9]/g, '');
+                if (restDigits.length >= 6) {
+                    rawVictim = `${restDigits}@s.whatsapp.net`;
+                }
+            }
+
+            if (!rawVictim) {
+                const activeList = Object.values(economyData.recentRobberies)
+                    .filter(r => r && !r.rescued && (now - (r.ts || 0)) <= POLICE_RESCUE_WINDOW)
+                    .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+
+                if (activeList.length === 0) {
+                    await sendHumanMessage(
+                        sock,
+                        chatJid,
+                        `🚓 *SEZIONE POLIZIA*\n\nAl momento non ci sono rapine recenti da fermare (entro 30 minuti).\n\nUso:\n\`polizia @utente\` oppure \`polizia 393531234567\``
+                    );
+                    return true;
+                }
+
+                const mentions = activeList.map(r => r.victimKey);
+                let text = `🚓 *SEZIONE POLIZIA — RAPINE RECENTI*\n\n`;
+                for (const r of activeList) {
+                    const leftMs = POLICE_RESCUE_WINDOW - (now - r.ts);
+                    text += `• @${r.victimKey.split('@')[0]} — rubate *${formatCoins(r.amount)}* (scade tra ${formatRemaining(leftMs)})\n`;
+                }
+                text += `\nUsa \`polizia @utente\` o \`polizia <numero>\` per salvarli!`;
+                await sendHumanMessage(sock, chatJid, text, { mentions });
+                return true;
+            }
+
+            const victimKey = normalizeUserKey(rawVictim);
+            const victimDigits = victimKey.replace(/[^0-9]/g, '');
+            const matchedEntryKey = Object.keys(economyData.recentRobberies).find(k =>
+                normalizeUserKey(k).replace(/[^0-9]/g, '') === victimDigits
+            );
+            const record = matchedEntryKey ? economyData.recentRobberies[matchedEntryKey] : null;
+
+            if (!record) {
+                await sendHumanMessage(
+                    sock,
+                    chatJid,
+                    `🚓 Nessuna rapina recente trovata per @${victimKey.split('@')[0]}.`,
+                    { mentions: [victimKey] }
+                );
+                return true;
+            }
+
+            if (record.rescued) {
+                await sendHumanMessage(
+                    sock,
+                    chatJid,
+                    `✅ @${victimKey.split('@')[0]} è già stato salvato dalla polizia!`,
+                    { mentions: [victimKey] }
+                );
+                return true;
+            }
+
+            if (now - (record.ts || 0) > POLICE_RESCUE_WINDOW) {
+                await sendHumanMessage(
+                    sock,
+                    chatJid,
+                    `⏳ Troppo tardi! Sono passati più di 30 minuti dalla rapina subita da @${victimKey.split('@')[0]}. Il ladro è scappato.`,
+                    { mentions: [victimKey] }
+                );
+                return true;
+            }
+
+            const { key: robberKey, data: robber } = getUser(record.robberKey);
+            const { key: savedVictimKey, data: victim } = getUser(record.victimKey);
+
+            if (userKey === robberKey) {
+                await sendHumanMessage(
+                    sock,
+                    chatJid,
+                    `🤨 @${userKey.split('@')[0]}, non puoi chiamare la polizia contro te stesso dopo la rapina!`,
+                    { mentions: [userKey] }
+                );
+                return true;
+            }
+
+            const refundAmount = Math.max(0, Number(record.amount) || 0);
+            const extraFine = randInt(50, 150);
+            let totalToTake = refundAmount + extraFine;
+
+            const takenFromWallet = Math.min(robber.wallet, totalToTake);
+            robber.wallet -= takenFromWallet;
+            totalToTake -= takenFromWallet;
+
+            const takenFromBank = Math.min(robber.bank, totalToTake);
+            robber.bank -= takenFromBank;
+            const totalTaken = takenFromWallet + takenFromBank;
+            const actualFine = Math.max(0, totalTaken - refundAmount);
+
+            victim.wallet += refundAmount;
+
+            let heroBonus = 0;
+            if (userKey !== savedVictimKey) {
+                heroBonus = 50;
+                user.wallet += heroBonus;
+            }
+
+            record.rescued = true;
+            record.rescuedBy = userKey;
+            record.rescuedAt = now;
+            saveEconomy();
+
+            const mentions = Array.from(new Set([userKey, savedVictimKey, robberKey]));
+            let msg = `🚨 *POLIZIA INTERVENUTA!*\n\n`;
+            msg += `@${userKey.split('@')[0]} ha salvato @${savedVictimKey.split('@')[0]}!\n`;
+            msg += `• Il ladro @${robberKey.split('@')[0]} è stato fermato e ha perso *${formatCoins(totalTaken)}* (refurtiva + multa finta di *${formatCoins(actualFine)}*).\n`;
+            msg += `• Restituiti *${formatCoins(refundAmount)}* nel portafoglio di @${savedVictimKey.split('@')[0]}.`;
+            if (heroBonus > 0) {
+                msg += `\n• Ricompensa civica per @${userKey.split('@')[0]}: *+${formatCoins(heroBonus)}*!`;
+            }
+
+            await sendHumanMessage(sock, chatJid, msg, { mentions });
             return true;
         }
 
