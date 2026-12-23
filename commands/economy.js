@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { MINIGAME_COMMANDS, MINIGAME_MENU_SECTION, executeMinigame } from './minigames.js';
 
 const ECONOMY_FILE = './bot_economy.json';
 
@@ -152,7 +153,8 @@ export const ECONOMY_COMMANDS = [
     'scommessa',
     'classifica', 'ricchi',
     'negozio', 'shop',
-    'compra'
+    'compra',
+    ...MINIGAME_COMMANDS
 ];
 
 export const ECONOMY_MENU_SECTION =
@@ -173,6 +175,7 @@ export const ECONOMY_MENU_SECTION =
 `- classifica (o ricchi) — Top 10 dei più ricchi (portafoglio + banca)\n\n` +
 `- negozio (o shop) — Vedi gli oggetti e i potenziamenti acquistabili\n\n` +
 `- compra [oggetto] — Compra uno scudo, fortuna o oggetto VIP\n\n` +
+`${MINIGAME_MENU_SECTION}\n\n` +
 `- giochi on/off — Attiva o disattiva i giochi in questo gruppo (admin/owner)`;
 
 export async function executeEconomy(command, ctx) {
@@ -754,5 +757,15 @@ export async function executeEconomy(command, ctx) {
         }
     }
 
-    return false;
+    return executeMinigame(command, {
+        ...ctx,
+        userKey,
+        user,
+        now,
+        getUser,
+        saveEconomy,
+        formatCoins,
+        formatRemaining,
+        randInt
+    });
 }
