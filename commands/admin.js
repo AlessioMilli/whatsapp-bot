@@ -3,6 +3,7 @@ import { GoogleGenAI } from '@google/genai';
 import fs from 'fs';
 import { executeEconomy, ECONOMY_MENU_SECTION } from './economy.js';
 import { handleProfanityMessage, executeProfanityCommand } from './profanity.js';
+import { executeTicketCommand } from './tickets.js';
 
 // 📂 Percorsi dei file di database locale
 const PHONE_BLACKLIST_FILE = './phone_blacklist.json';
@@ -752,6 +753,20 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
             }).catch(() => {});
         }
 
+        const handledByTickets = await executeTicketCommand(command, {
+            sock,
+            chatJid,
+            sender,
+            isGroup,
+            cleanMessageText,
+            args,
+            isOwner,
+            ownerJid: OWNER_JID,
+            groupName: isGroup ? (savedGroups.get(chatJid)?.subject || chatJid) : 'Chat privata',
+            sendHumanMessage
+        });
+        if (handledByTickets) return true;
+
         const handledByEconomy = await executeEconomy(command, {
             sock,
             chatJid,
@@ -1035,7 +1050,6 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
             }
 
             case 'commands':
-            case 'aiuto':
             case 'menu': {
                 let menuText = `📋 *LISTA COMPLETA DEI COMANDI DEL BOT*\n\n` +
 
@@ -1068,6 +1082,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
 `- linklist — Mostra i domini consentiti\n\n` +
 `- antiphoto on/off [@utente] — Blocco automatico foto (globale o utente)\n\n` +
 `- antibestemmia [on/off | modo | aggiungi | rimuovi | lista] — Rileva e gestisce bestemmie e parolacce nel gruppo\n\n` +
+`- supporto [messaggio] — Apre un ticket di assistenza con il team (risposta in chat privata)\n\n` +
 `- cooldown on/off — Limite antispam tra comandi\n\n` +
 `- welcome on/off — Gestisce il messaggio di benvenuto\n\n` +
 `- protezione on/off @utente — Protegge o sblocca un utente da sanzioni\n\n` +
@@ -1082,7 +1097,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
 `- online (o presente) — Torna disponibile e avvisa chi ti ha cercato\n\n` +
 `- setgeminiak [chiave] (o setapi) — Imposta la chiave API in privato (solo owner)\n\n` +
 `- getjid — Mostra il tuo JID personale (o l'ID del gruppo se sei in gruppo)\n\n` +
-`- chiedialessio [messaggio] — Invia un messaggio diretto ad Alessio\n\n` +
+`- supporto [messaggio] (o chiedialessio) — Apre un ticket di assistenza con il team in chat privata\n\n` +
 `- ricorda [tempo] [testo] — Promemoria automatico (es. ricorda 10m pausa)\n\n` +
 `- clearmetutto (o botclean) — Cancella tutti i messaggi inviati dal bot nella chat\n\n` +
 `- sticker (o s) — Trasforma una foto in adesivo WhatsApp\n\n` +
@@ -1101,7 +1116,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
 `${ECONOMY_MENU_SECTION}\n\n` +
 
 `🛠️ *GESTIONE GLOBALE, RICERCA JID E COMANDI EXTRA*\n\n` +
-`- commands (o aiuto / menu) — Mostra questa lista comandi\n\n` +
+`- commands (o menu) — Mostra questa lista comandi\n\n` +
 `- banphone <numero> (o ban) — Inserisce un numero nella blacklist permanente\n\n` +
 `- sblocconumero <numero> (o unblockphone) — Rimuove un numero dalla blacklist\n\n` +
 `- blockuser @utente — Inserisce l'utente nella blacklist globale\n\n` +
@@ -1120,6 +1135,9 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                 if (isOwner(sender, sock)) {
                     menuText += `\n\n👑 *COMANDI ESCLUSIVI OWNER*\n\n` +
                     `- stato (o info) — Riepilogo uptime, RAM, gruppi e stato bot\n\n` +
+                    `- ticket (o listaticket) — Elenca i ticket di assistenza aperti\n\n` +
+                    `- risponditicket <ID> <testo> — Risponde in privato all'utente del ticket\n\n` +
+                    `- chiuditicket <ID> [nota] — Chiude il ticket e avvisa l'utente in privato\n\n` +
                     `- broadcast [testo] — Invia un annuncio in tutti i gruppi attivi\n\n` +
                     `- listagruppi — Elenco gruppi con stato (attivo/in pausa/bloccato)\n\n` +
                     `- banlist — Numeri e utenti in blacklist\n\n` +
@@ -1699,14 +1717,6 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                 return true;
             }
 
-            case 'chiedialessio': {
-                const userMessage = cleanMessageText.replace(/^chiedialessio/i, '').trim();
-                if (userMessage) {
-                    await sendHumanMessage(sock, OWNER_JID, `✉ Supporto da gruppo:\nUtente: @${sender.split('@')[0]}\nTesto:${userMessage}`, { mentions: [sender] });
-                    await sendHumanMessage(sock, chatJid, "✉ Messaggio inoltrato ad Alessio.");
-                }
-                return true;
-            }
 
             case 'tagall':
             case 'tutti': {
