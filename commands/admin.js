@@ -4,6 +4,7 @@ import fs from 'fs';
 import { executeEconomy, ECONOMY_MENU_SECTION } from './economy.js';
 import { handleProfanityMessage, executeProfanityCommand } from './profanity.js';
 import { executeTicketCommand } from './tickets.js';
+import { AI_GUARD_COMMANDS, AI_GUARD_MENU, executeAiGuardCommand, handleAiGuardMessage } from './aiguard.js';
 
 // 📂 Percorsi dei file di database locale
 const PHONE_BLACKLIST_FILE = './phone_blacklist.json';
@@ -254,6 +255,7 @@ function getGroupConfig(chatJid) {
             gamesEnabled: true,
             profanityFilter: true,
             profanityAction: 'entrambi',
+            aiGuardActive: false,
             shutdownTime: "",
             protectedUsers: new Set()
         });
@@ -291,6 +293,7 @@ if (fs.existsSync(STATE_FILE)) {
                 conf.gamesEnabled = gConf.gamesEnabled !== undefined ? gConf.gamesEnabled : true;
                 conf.profanityFilter = gConf.profanityFilter !== undefined ? gConf.profanityFilter : true;
                 conf.profanityAction = ['avvisa', 'cancella', 'entrambi'].includes(gConf.profanityAction) ? gConf.profanityAction : 'entrambi';
+                conf.aiGuardActive = gConf.aiGuardActive === true;
                 conf.shutdownTime = (typeof gConf.shutdownTime === 'string' && /^\d{2}:\d{2}$/.test(gConf.shutdownTime)) ? gConf.shutdownTime : "";
                 if (gConf.linkWhitelist) {
                     conf.linkWhitelist = new Set(gConf.linkWhitelist);
@@ -327,6 +330,7 @@ function saveBotState() {
                 gamesEnabled: conf.gamesEnabled !== undefined ? conf.gamesEnabled : true,
                 profanityFilter: conf.profanityFilter !== undefined ? conf.profanityFilter : true,
                 profanityAction: ['avvisa', 'cancella', 'entrambi'].includes(conf.profanityAction) ? conf.profanityAction : 'entrambi',
+                aiGuardActive: conf.aiGuardActive === true,
                 shutdownTime: conf.shutdownTime || "",
                 linkWhitelist: Array.from(conf.linkWhitelist || []),
                 photoRestrictedUsers: Array.from(conf.photoRestrictedUsers),
@@ -630,7 +634,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
             'setname', 'lockinfo', 'unlockinfo', 'link', 'linkallow', 'linkblock', 'linklist',
             'antiphoto', 'cooldown', 'welcome', 'protezione', 'setwelcome', 'lockgroup',
             'unlockgroup', 'tagall', 'tutti', 'top', 'stats', 'ripeti', 'flood', 'riassumi',
-            'antibestemmia'
+            'antibestemmia', 'aiguard'
         ];
         if (!isGroup && GROUP_ONLY_COMMANDS.includes(command)) {
             await sendHumanMessage(sock, chatJid, "⛔ *Errore di sistema:* Non puoi usare questo comando in chat privata. I comandi dedicati ai gruppi funzionano esclusivamente all'interno di un gruppo.");
@@ -721,6 +725,35 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
             saveBotState
         });
         if (handledByProfanityCmd) return true;
+
+        // Gestione comando Guardia IA (aiguard)
+        const handledByAiGuardCmd = await executeAiGuardCommand(command, {
+            sock,
+            chatJid,
+            sender,
+            isGroup,
+            args,
+            isOwner,
+            config,
+            sendInstantMessage,
+            saveBotState
+        });
+        if (handledByAiGuardCmd) return true;
+
+        // Controllo automatico Guardia IA sui messaggi (banned istantaneamente e in silenzio se insulta pesantemente)
+        if (isGroup && config.aiGuardActive && command !== 'aiguard') {
+            const bannedByAi = await handleAiGuardMessage({
+                sock,
+                m,
+                chatJid,
+                sender,
+                messageText: cleanMessageText,
+                isGroup,
+                isOwner,
+                config
+            });
+            if (bannedByAi) return true;
+        }
 
         // Controllo automatico bestemmie e parolacce nei gruppi attivi
         if (isGroup && config.profanityFilter && command !== 'antibestemmia') {
@@ -1082,6 +1115,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
 `- linklist — Mostra i domini consentiti\n\n` +
 `- antiphoto on/off [@utente] — Blocco automatico foto (globale o utente)\n\n` +
 `- antibestemmia [on/off | modo | aggiungi | rimuovi | lista] — Rileva e gestisce bestemmie e parolacce nel gruppo\n\n` +
+`${AI_GUARD_MENU}\n\n` +
 `- supporto [messaggio] — Apre un ticket di assistenza con il team (risposta in chat privata)\n\n` +
 `- cooldown on/off — Limite antispam tra comandi\n\n` +
 `- welcome on/off — Gestisce il messaggio di benvenuto\n\n` +
@@ -2311,16 +2345,43 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
             }
 
             case 'blockuser': {
-                if (!isOwner(sender, sock) || !targetMention) return true;
-                blacklist.add(targetMention);
-                await sendHumanMessage(sock, chatJid, "🚫 Utente inserito nella blacklist globale.", { mentions: [targetMention] });
+                if (!isOwner(sender, sock)) {
+                    await sendHumanMessage(sock, chatJid, "⛔ Solo l'owner o i co-owner possono bloccare gli utenti.");
+                    return true;
+                }
+                const rawTarget = targetMention || args[1];
+                const cleanNum = rawTarget ? rawTarget.replace(/[^0-9]/g, '') : '';
+                if (!cleanNum || cleanNum.length < 6) {
+                    await sendHumanMessage(sock, chatJid, "⚠️ Uso: `blockuser @utente` oppure `blockuser <numero>`");
+                    return true;
+                }
+                const targetJid = `${cleanNum}@s.whatsapp.net`;
+                blacklist.add(targetJid);
+
+                if (isGroup) {
+                    try {
+                        await sock.groupParticipantsUpdate(chatJid, [targetJid], "remove");
+                    } catch (e) {}
+                }
+
+                await sendHumanMessage(sock, chatJid, `🚫 L'utente @${cleanNum} è stato inserito nella blacklist globale ed espulso.`, { mentions: [targetJid] });
                 return true;
             }
 
             case 'unblockuser': {
-                if (!isOwner(sender, sock) || !targetMention) return true;
-                blacklist.delete(targetMention);
-                await sendHumanMessage(sock, chatJid, "✅ Utente rimosso dalla blacklist globale.", { mentions: [targetMention] });
+                if (!isOwner(sender, sock)) {
+                    await sendHumanMessage(sock, chatJid, "⛔ Solo l'owner o i co-owner possono sbloccare gli utenti.");
+                    return true;
+                }
+                const rawTarget = targetMention || args[1];
+                const cleanNum = rawTarget ? rawTarget.replace(/[^0-9]/g, '') : '';
+                if (!cleanNum || cleanNum.length < 6) {
+                    await sendHumanMessage(sock, chatJid, "⚠️ Uso: `unblockuser @utente` oppure `unblockuser <numero>`");
+                    return true;
+                }
+                const targetJid = `${cleanNum}@s.whatsapp.net`;
+                blacklist.delete(targetJid);
+                await sendHumanMessage(sock, chatJid, `✅ L'utente @${cleanNum} è stato rimosso dalla blacklist globale.`, { mentions: [targetJid] });
                 return true;
             }
 
