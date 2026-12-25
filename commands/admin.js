@@ -4,7 +4,7 @@ import fs from 'fs';
 import { executeEconomy, ECONOMY_MENU_SECTION } from './economy.js';
 import { handleProfanityMessage, executeProfanityCommand } from './profanity.js';
 import { executeTicketCommand } from './tickets.js';
-import { AI_GUARD_COMMANDS, AI_GUARD_MENU, executeAiGuardCommand, handleAiGuardMessage } from './aiguard.js';
+import { EYE_GUARD_COMMANDS, EYE_GUARD_MENU, executeEyeGuardCommand, handleEyeGuardMessage } from './aiguard.js';
 
 // 📂 Percorsi dei file di database locale
 const PHONE_BLACKLIST_FILE = './phone_blacklist.json';
@@ -255,7 +255,7 @@ function getGroupConfig(chatJid) {
             gamesEnabled: true,
             profanityFilter: true,
             profanityAction: 'entrambi',
-            aiGuardActive: false,
+            eyeGuardUsers: new Set(),
             shutdownTime: "",
             protectedUsers: new Set()
         });
@@ -293,7 +293,7 @@ if (fs.existsSync(STATE_FILE)) {
                 conf.gamesEnabled = gConf.gamesEnabled !== undefined ? gConf.gamesEnabled : true;
                 conf.profanityFilter = gConf.profanityFilter !== undefined ? gConf.profanityFilter : true;
                 conf.profanityAction = ['avvisa', 'cancella', 'entrambi'].includes(gConf.profanityAction) ? gConf.profanityAction : 'entrambi';
-                conf.aiGuardActive = gConf.aiGuardActive === true;
+                conf.eyeGuardUsers = gConf.eyeGuardUsers ? new Set(gConf.eyeGuardUsers) : new Set();
                 conf.shutdownTime = (typeof gConf.shutdownTime === 'string' && /^\d{2}:\d{2}$/.test(gConf.shutdownTime)) ? gConf.shutdownTime : "";
                 if (gConf.linkWhitelist) {
                     conf.linkWhitelist = new Set(gConf.linkWhitelist);
@@ -330,7 +330,7 @@ function saveBotState() {
                 gamesEnabled: conf.gamesEnabled !== undefined ? conf.gamesEnabled : true,
                 profanityFilter: conf.profanityFilter !== undefined ? conf.profanityFilter : true,
                 profanityAction: ['avvisa', 'cancella', 'entrambi'].includes(conf.profanityAction) ? conf.profanityAction : 'entrambi',
-                aiGuardActive: conf.aiGuardActive === true,
+                eyeGuardUsers: Array.from(conf.eyeGuardUsers || []),
                 shutdownTime: conf.shutdownTime || "",
                 linkWhitelist: Array.from(conf.linkWhitelist || []),
                 photoRestrictedUsers: Array.from(conf.photoRestrictedUsers),
@@ -634,7 +634,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
             'setname', 'lockinfo', 'unlockinfo', 'link', 'linkallow', 'linkblock', 'linklist',
             'antiphoto', 'cooldown', 'welcome', 'protezione', 'setwelcome', 'lockgroup',
             'unlockgroup', 'tagall', 'tutti', 'top', 'stats', 'ripeti', 'flood', 'riassumi',
-            'antibestemmia', 'aiguard'
+            'antibestemmia', 'eyeguard'
         ];
         if (!isGroup && GROUP_ONLY_COMMANDS.includes(command)) {
             await sendHumanMessage(sock, chatJid, "⛔ *Errore di sistema:* Non puoi usare questo comando in chat privata. I comandi dedicati ai gruppi funzionano esclusivamente all'interno di un gruppo.");
@@ -726,23 +726,24 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
         });
         if (handledByProfanityCmd) return true;
 
-        // Gestione comando Guardia IA (aiguard)
-        const handledByAiGuardCmd = await executeAiGuardCommand(command, {
+        // Gestione comando EyeGuard (eyeguard / eyeguard off)
+        const handledByEyeGuardCmd = await executeEyeGuardCommand(command, {
             sock,
             chatJid,
             sender,
             isGroup,
             args,
+            targetMention,
             isOwner,
             config,
-            sendInstantMessage,
+            sendHumanMessage,
             saveBotState
         });
-        if (handledByAiGuardCmd) return true;
+        if (handledByEyeGuardCmd) return true;
 
-        // Controllo automatico Guardia IA sui messaggi (banned istantaneamente e in silenzio se insulta pesantemente)
-        if (isGroup && config.aiGuardActive && command !== 'aiguard') {
-            const bannedByAi = await handleAiGuardMessage({
+        // Controllo automatico EyeGuard sui messaggi (banned istantaneamente e in silenzio se l'utente sorvegliato insulta)
+        if (isGroup && config.eyeGuardUsers && config.eyeGuardUsers.size > 0 && command !== 'eyeguard') {
+            const bannedByEye = await handleEyeGuardMessage({
                 sock,
                 m,
                 chatJid,
@@ -752,7 +753,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
                 isOwner,
                 config
             });
-            if (bannedByAi) return true;
+            if (bannedByEye) return true;
         }
 
         // Controllo automatico bestemmie e parolacce nei gruppi attivi
@@ -1115,7 +1116,7 @@ export async function execute(sock, m, chatJid, messageText, sender, isGroup) {
 `- linklist — Mostra i domini consentiti\n\n` +
 `- antiphoto on/off [@utente] — Blocco automatico foto (globale o utente)\n\n` +
 `- antibestemmia [on/off | modo | aggiungi | rimuovi | lista] — Rileva e gestisce bestemmie e parolacce nel gruppo\n\n` +
-`${AI_GUARD_MENU}\n\n` +
+`${EYE_GUARD_MENU}\n\n` +
 `- supporto [messaggio] — Apre un ticket di assistenza con il team (risposta in chat privata)\n\n` +
 `- cooldown on/off — Limite antispam tra comandi\n\n` +
 `- welcome on/off — Gestisce il messaggio di benvenuto\n\n` +

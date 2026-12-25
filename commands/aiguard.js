@@ -13,104 +13,140 @@ function getApiKey() {
             }
         } catch (e) {}
     }
-    return '';
+    return process.env.GEMINI_API_KEY || '';
 }
 
-export const AI_GUARD_COMMANDS = ['aiguard', 'guardiaia', 'guardia'];
+export const EYE_GUARD_COMMANDS = ['eyeguard'];
 
-export const AI_GUARD_MENU =
-`- aiguard on/off — Attiva la Guardia IA di Gemini: banna istantaneamente e silenziosamente chi insulta pesantemente`;
+export const EYE_GUARD_MENU =
+`- eyeguard [@utente | <numero>] — Attiva la protezione IA mirata su un utente\n\n` +
+`- eyeguard off [@utente | <numero>] — Disattiva la protezione IA mirata su un utente`;
 
-/**
- * Valuta con Gemini se un messaggio contiene insulti gravi, bullismo o minacce dirette verso qualcuno.
- * Restituisce true se l'utente deve essere bannato istantaneamente.
- */
 export async function evaluateInsultWithGemini(messageText) {
     const apiKey = getApiKey();
-    if (!apiKey) return false;
+    if (!apiKey) {
+        console.warn('⚠️ EyeGuard: nessuna chiave API Gemini trovata.');
+        return false;
+    }
 
     try {
-        const ai = new GoogleGenAI({ apiKey });
-        const prompt =
-            `Analizza il seguente messaggio inviato in una chat di gruppo WhatsApp.\n` +
-            `Determina se il messaggio contiene insulti pesanti, offese gravi, bullismo o minacce dirette rivolte a una o più persone.\n` +
-            `Rispondi ESCLUSIVAMENTE con la parola "SI" se è un insulto grave/tossico/minaccioso, oppure "NO" se è un linguaggio normale o conversazione comune.\n\n` +
-            `Messaggio: "${messageText}"`;
-
-        const response = await ai.models.generateContent({
-            model: 'gemini-2.5-flash',
-            contents: prompt
+        const ai = new GoogleGenAI({
+            apiKey,
+            httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
         });
 
-        const answer = response.text ? response.text.trim().toUpperCase() : '';
+        const interaction = await ai.interactions.create({
+            model: 'gemini-helium',
+            system_instruction: 'Sei un filtro di moderazione per chat WhatsApp. Devi valutare severamente se un messaggio contiene insulti pesanti, offese gravi, minacce o turpiloquio tossico.',
+            input: `Analizza questo messaggio inviato in un gruppo:\n"${messageText}"\n\nContiene insulti pesanti, offese gravi o attacchi tossici verso qualcuno? Rispondi ESCLUSIVAMENTE con la parola SI oppure NO.`,
+            store: false
+        });
+
+        const answer = String(interaction.outputs?.[0]?.text || interaction.text || '').trim().toUpperCase();
+        console.log(`🛡️ EyeGuard check ("${messageText}") -> Gemini response: "${answer}"`);
         return answer.includes('SI');
     } catch (e) {
+        console.error('❌ EyeGuard Gemini evaluation error:', e);
         return false;
     }
 }
 
-/**
- * Gestisce il comando `aiguard` (attivabile solo da owner o co-owner).
- */
-export async function executeAiGuardCommand(command, ctx) {
-    if (!AI_GUARD_COMMANDS.includes(command)) return false;
+export async function executeEyeGuardCommand(command, ctx) {
+    if (!EYE_GUARD_COMMANDS.includes(command)) return false;
 
-    const { sock, chatJid, sender, isGroup, args, isOwner, config, sendHumanMessage, saveBotState } = ctx;
+    const { sock, chatJid, sender, isGroup, args, targetMention, isOwner, config, sendHumanMessage, saveBotState } = ctx;
 
     if (!isGroup) {
-        await sendHumanMessage(sock, chatJid, "⛔ *Errore di sistema:* `aiguard` può essere attivato solo all'interno di un gruppo.");
+        await sendHumanMessage(sock, chatJid, "⛔ *Errore di sistema:* `eyeguard` può essere usato solo all'interno di un gruppo.");
         return true;
     }
 
     if (!isOwner(sender, sock)) {
-        await sendHumanMessage(sock, chatJid, "⛔ Solo l'owner o i co-owner possono attivare o disattivare la Guardia IA.");
+        await sendHumanMessage(sock, chatJid, "⛔ Solo l'owner o i co-owner possono gestire `eyeguard`.");
         return true;
     }
 
+    if (!config.eyeGuardUsers) {
+        config.eyeGuardUsers = new Set();
+    }
+
     const sub = (args[1] || '').toLowerCase();
-    if (sub !== 'on' && sub !== 'off') {
-        const status = config.aiGuardActive ? 'ATTIVA 🟢' : 'DISATTIVATA ⏸️';
+    const isOff = sub === 'off';
+    const targetArgIndex = isOff ? 2 : 1;
+    const rawTarget = targetMention || args[targetArgIndex];
+
+    let targetJid = '';
+    if (rawTarget) {
+        const cleanNum = rawTarget.replace(/[^0-9]/g, '');
+        if (cleanNum.length >= 6) {
+            targetJid = `${cleanNum}@s.whatsapp.net`;
+        }
+    }
+
+    if (!targetJid) {
+        const activeList = Array.from(config.eyeGuardUsers);
+        let out = `👁️ *EYEGUARD (Protezione IA Mirata)*\n\n`;
+        if (activeList.length === 0) {
+            out += `Nessun utente sotto sorveglianza EyeGuard in questo gruppo.\n\n`;
+        } else {
+            out += `Utenti sotto sorveglianza:\n`;
+            activeList.forEach(jid => {
+                out += `• @${jid.split('@')[0]}\n`;
+            });
+            out += `\n`;
+        }
+        out += `Uso:\n- \`eyeguard @utente\` (o numero)\n- \`eyeguard off @utente\` (o numero)`;
+        await sendHumanMessage(sock, chatJid, out, { mentions: activeList });
+        return true;
+    }
+
+    const targetNum = targetJid.split('@')[0];
+
+    if (isOff) {
+        config.eyeGuardUsers.delete(targetJid);
+        if (saveBotState) saveBotState();
         await sendHumanMessage(
             sock,
             chatJid,
-            `🛡️ *GUARDIA IA (GEMINI)*\n\n` +
-            `• Stato nel gruppo: *${status}*\n\n` +
-            `Quando è attiva, l'IA analizza i messaggi e banna istantaneamente e in modo silenzioso chi insulta pesantemente gli altri.\n\n` +
-            `Uso:\n- \`aiguard on\`\n- \`aiguard off\``
+            `✅ EyeGuard disattivato per @${targetNum}. L'utente non è più sotto sorveglianza mirata.`,
+            { mentions: [targetJid] }
         );
         return true;
     }
 
-    config.aiGuardActive = (sub === 'on');
+    config.eyeGuardUsers.add(targetJid);
     if (saveBotState) saveBotState();
 
     await sendHumanMessage(
         sock,
         chatJid,
-        config.aiGuardActive
-            ? `🟢 Guardia IA *attivata*! Gemini controllerà i messaggi e bannerà istantaneamente i trasgressori in silenzio.`
-            : `⏸️ Guardia IA *disattivata* in questo gruppo.`
+        `👁️🟢 EyeGuard *attivato* per @${targetNum}!\nSe questo utente pubblicherà insulti pesanti o tossici, Gemini lo bannerà istantaneamente e in silenzio.`,
+        { mentions: [targetJid] }
     );
     return true;
 }
 
-/**
- * Controlla i messaggi in tempo reale nei gruppi con `aiGuardActive` attivo.
- * Se Gemini rileva insulti gravi, banna l'utente all'istante senza avvisi o risposte.
- */
-export async function handleAiGuardMessage(ctx) {
+export async function handleEyeGuardMessage(ctx) {
     const { sock, m, chatJid, sender, messageText, isGroup, isOwner, config } = ctx;
-    if (!isGroup || !messageText || !config?.aiGuardActive) return false;
+    if (!isGroup || !messageText || !config?.eyeGuardUsers || config.eyeGuardUsers.size === 0) return false;
     if (m?.key?.fromMe) return false;
-    if (isOwner(sender, sock)) return false;
+    if (isOwner(sender, sender.includes('@s.whatsapp.net') ? sender : (sock.user?.id ? sock.user.id.split(':')[0] + '@s.whatsapp.net' : ""))) return false;
 
-    // Controllo rapido preliminare per evitare chiamate API superflue su messaggi troppo corti
-    if (messageText.length < 4) return false;
+    const senderClean = String(sender || '').split('@')[0].replace(/[^0-9]/g, '');
+    const isWatched = Array.from(config.eyeGuardUsers).some(jid =>
+        jid.replace(/[^0-9]/g, '') === senderClean
+    );
+
+    if (!isWatched) return false;
+    if (messageText.length < 2) return false;
+
+    console.log(`👁️ EyeGuard inspecting message from watched user @${senderClean}: "${messageText}"`);
 
     const isToxic = await evaluateInsultWithGemini(messageText);
     if (!isToxic) return false;
 
-    // Azione istantanea e silenziosa: cancella il messaggio ed espelle (banna) l'utente dal gruppo
+    console.log(`🚨 EyeGuard detected toxic insult from @${senderClean}. Executing silent ban...`);
+
     try {
         await sock.sendMessage(chatJid, { delete: m.key });
     } catch (e) {}
